@@ -1,0 +1,33 @@
+{
+  "enabled": {
+    "description": "是否启用筑由物理房屋接入",
+    "type": "bool",
+    "default": true
+  },
+  "base_url": {
+    "description": "YouAbode Sidecar 基础地址",
+    "type": "string",
+    "default": "http://127.0.0.1:18790"
+  },
+  "api_token": {
+    "description": "Sidecar Bearer 机器凭证（HOUSE_API_TOKEN）",
+    "type": "string",
+    "default": "",
+    "obvious_hint": true
+  },
+  "timeout_ms": {
+    "description": "单次 HTTP 请求超时（毫秒，最小 50 毫秒）",
+    "type": "int",
+    "default": 500
+  },
+  "enable_cmd": {
+    "description": "是否拦截 /状态 并直接回复（0 Token）",
+    "type": "bool",
+    "default": true
+  },
+  "enable_move": {
+    "description": "是否向模型提供 position_move 工具",
+    "type": "bool",
+    "default": true
+  }
+}

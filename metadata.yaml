@@ -1,0 +1,11 @@
+name: astrbot_plugin_youabode
+display_name: 筑由（YouAbode）房屋适配
+short_desc: 通过本地/私网 YouAbode Sidecar 接入物理房屋上下文、状态查询与移动工具
+desc: >-
+  按轮临时注入房屋上下文（L0），/状态由 Sidecar 确定性直返（L1-Cmd，0 Token），
+  position_move 由 Sidecar 保证调用幂等，每轮最多成功移动 3 次（L1-Move）。
+  默认请求超时为 500 毫秒，服务故障时静默降级。
+version: v0.1.0
+author: Stonogic086
+repo: https://github.com/Stonogic086/youabode
+astrbot_version: ">=4.0"
