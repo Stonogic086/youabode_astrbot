@@ -29,5 +29,15 @@
     "description": "是否向模型提供 position_move 工具",
     "type": "bool",
     "default": true
+  },
+  "snapshot_recent_window_hours": {
+    "description": "近期动态回溯时间窗（小时，0 表示关闭，范围 0-24）",
+    "type": "int",
+    "default": 12
+  },
+  "snapshot_max_recent_events": {
+    "description": "每轮最多注入的近期动态条数（0 表示关闭，范围 0-20）",
+    "type": "int",
+    "default": 8
   }
 }

@@ -24,6 +24,10 @@ from .ingress import (
 )
 
 
+def _bounded_int(value: object, default: int, maximum: int) -> int:
+    return min(maximum, max(0, value)) if type(value) is int else default
+
+
 class PositionMoveTool(FunctionTool[AstrAgentContext]):
     async def call(self, context: ContextWrapper[AstrAgentContext], /, **kwargs) -> str:
         event = getattr(getattr(context, "context", None), "event", None)
@@ -195,9 +199,15 @@ class YouAbodePlugin(Star):
             return
 
         if not event.get_extra("youabode_ctx_injected"):
+            options = {}
+            if isinstance(meta.get("snapshotDefaults"), dict):
+                options["snapshot"] = {
+                    "recentWindowHours": _bounded_int(self.config.get("snapshot_recent_window_hours"), 12, 24),
+                    "maxRecentEvents": _bounded_int(self.config.get("snapshot_max_recent_events"), 8, 20),
+                }
             response = await client.get_context(
                 scope=resolve_scope(event), turn_id=resolve_turn_id(event),
-                mode="snapshot", layout="split",
+                mode="snapshot", layout="split", **options,
             )
             if response is None or client is not self.client:
                 return

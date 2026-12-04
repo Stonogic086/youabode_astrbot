@@ -77,6 +77,14 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             "scope": "scope", "turnId": "turn", "mode": "snapshot", "layout": "split",
         })
 
+    async def test_context_sends_snapshot_options_when_provided(self):
+        options = {"recentWindowHours": 0, "maxRecentEvents": 20}
+        await self.client.get_context(scope="scope", turn_id="turn", snapshot=options)
+        self.assertEqual(json.loads(self.requests[-1].content), {
+            "scope": "scope", "turnId": "turn", "mode": "snapshot", "layout": "split",
+            "snapshot": options,
+        })
+
     async def test_http_timeout_does_not_log_exception_or_request_body(self):
         self.responder.side_effect = httpx.ReadTimeout("fixture-credential 不应回显正文")
         with self.assertLogs("astrbot_plugin_youabode.client", level="DEBUG") as logs:
@@ -284,6 +292,42 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_context.assert_awaited_once_with(
             scope="qq:FriendMessage:31", turn_id="m-1", mode="snapshot", layout="split",
         )
+
+    async def test_snapshot_options_are_bounded_when_sidecar_advertises_support(self):
+        self.client.get_meta.return_value = dict(self.meta, snapshotDefaults={})
+        await self.plugin._ensure_meta(force=True)
+        self.client.get_context.return_value = {"turnBlock": "当前状态"}
+        for hours, events, expected in (
+            (6, 4, (6, 4)), (-3, 100, (0, 20)), (99, -1, (24, 0)), (0, 0, (0, 0)),
+            (True, False, (12, 8)), ("6", 3.5, (12, 8)), (None, None, (12, 8)),
+        ):
+            with self.subTest(hours=hours, events=events):
+                self.config.update(snapshot_recent_window_hours=hours, snapshot_max_recent_events=events)
+                self.client.get_context.reset_mock()
+                await self.plugin.inject_house_context(FakeEvent(), self.request())
+                self.client.get_context.assert_awaited_once_with(
+                    scope="qq:FriendMessage:31", turn_id="m-1", mode="snapshot", layout="split",
+                    snapshot={"recentWindowHours": expected[0], "maxRecentEvents": expected[1]},
+                )
+
+    async def test_snapshot_options_are_omitted_without_a_capability_object(self):
+        self.config.update(snapshot_recent_window_hours=2, snapshot_max_recent_events=1)
+        self.client.get_context.return_value = {"turnBlock": "当前状态"}
+        for meta in (self.meta, dict(self.meta, snapshotDefaults=True)):
+            self.client.get_meta.return_value = meta
+            await self.plugin._ensure_meta(force=True)
+            self.client.get_context.reset_mock()
+            await self.plugin.inject_house_context(FakeEvent(), self.request())
+            self.client.get_context.assert_awaited_once_with(
+                scope="qq:FriendMessage:31", turn_id="m-1", mode="snapshot", layout="split",
+            )
+
+    def test_snapshot_config_schema_exposes_integer_defaults(self):
+        schema = json.loads(Path(__file__).resolve().parents[1].joinpath("_conf_schema.json").read_text(encoding="utf-8"))
+        for name, default in (("snapshot_recent_window_hours", 12), ("snapshot_max_recent_events", 8)):
+            with self.subTest(name=name):
+                self.assertEqual(schema[name]["type"], "int")
+                self.assertEqual(schema[name]["default"], default)
 
     async def test_snapshot_strips_move_when_unpublished_or_context_times_out(self):
         self.client.get_context.return_value = None

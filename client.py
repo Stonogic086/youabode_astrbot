@@ -57,8 +57,11 @@ class YouAbodeClient:
 
     async def get_context(
         self, *, scope: str, turn_id: str, mode: str = "snapshot", layout: str = "split",
+        snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         body = {"scope": scope, "turnId": turn_id, "mode": mode, "layout": layout}
+        if snapshot is not None:
+            body["snapshot"] = snapshot
         return await self._request("POST", "/v1/context", json=body)
 
     async def post_move(
