@@ -8,7 +8,7 @@ MOVE_TOOL_NAME = "position_move"
 def _component_kind(component) -> str:
     kind = getattr(component, "type", None)
     name = str(getattr(kind, "value", kind)).lower()
-    if name in ("plain", "at"):
+    if name in ("plain", "at", "atall", "image", "reply", "file", "record", "video"):
         return name
     return type(component).__name__.lower()
 
@@ -38,6 +38,47 @@ def classify_message(
     if plain_parts:
         return "plain", bool(is_private or is_at_or_wake), text
     return "other", False, ""
+
+
+def has_single_mention(components) -> bool:
+    return sum(_component_kind(component) == "at" for component in components) == 1
+
+
+def literal_command(components, *, is_private: bool) -> str:
+    parts = []
+    for component in components:
+        kind = _component_kind(component)
+        if kind == "plain":
+            parts.append(str(getattr(component, "text", "")))
+        elif kind == "at" and (not is_private or getattr(component, "qq", None) == "qq_official"):
+            parts.append(" ")
+        else:
+            return ""
+    return "".join(parts).strip()
+
+
+def matches_model_wake_prefix(config, platform_name: str, message_str: str) -> bool:
+    prefix = config.get("provider_settings", {}).get("wake_prefix", "")
+    for bot_prefix in config.get("wake_prefix", ()):
+        if prefix.startswith(bot_prefix):
+            prefix = prefix[len(bot_prefix):]
+    if platform_name == "lark":
+        message_str = message_str.lstrip()
+    return platform_name == "webchat" or not prefix or message_str.startswith(prefix)
+
+
+def mailbox_text(components) -> str:
+    placeholders = {
+        "reply": "引用", "image": "图片", "file": "文件", "record": "语音", "video": "视频",
+    }
+    parts = []
+    for component in components:
+        kind = _component_kind(component)
+        if kind == "plain":
+            parts.append(str(getattr(component, "text", "")))
+        elif kind not in ("at", "atall"):
+            parts.append(f"［{placeholders.get(kind, '其他消息内容')}］")
+    return "".join(parts).strip()
 
 
 def _clean_id(value) -> str:

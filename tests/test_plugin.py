@@ -14,7 +14,7 @@ from astrbot_plugin_youabode.client import YouAbodeClient
 from astrbot_plugin_youabode.ingress import MOVE_TOOL_NAME
 
 
-class ClientTests(unittest.IsolatedAsyncioTestCase):
+class ClientSetup:
     async def asyncSetUp(self):
         self.responder = Mock(return_value=httpx.Response(200, json={"ok": True}))
         self.requests = []
@@ -30,6 +30,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.client = YouAbodeClient("http://sidecar.example", "fixture-credential", 1)
         self.addAsyncCleanup(self.client.aclose)
 
+
+class ClientTests(ClientSetup, unittest.IsolatedAsyncioTestCase):
     async def test_meta_uses_bearer_and_requires_ready_v1(self):
         ready = {"apiMajor": 1, "ready": True, "published": False}
         self.responder.return_value = httpx.Response(200, json=ready)
@@ -155,6 +157,7 @@ class FakeEvent:
         self._text = text
         self._extra = {}
         self.stopped = False
+        self.sent = []
 
     def get_messages(self):
         return [SimpleNamespace(type="At", qq="qq_official"),
@@ -171,6 +174,12 @@ class FakeEvent:
 
     def get_self_id(self):
         return "qq_official"
+
+    def get_sender_id(self):
+        return "fixture-user"
+
+    async def send(self, chain):
+        self.sent.append(chain.text)
 
     def get_sender_name(self):
         return "测试用户"
@@ -192,15 +201,24 @@ def _load_plugin():
     decorator = lambda *args, **kwargs: lambda function: function
     filters = ModuleType("astrbot.api.event.filter")
     filters.EventMessageType = SimpleNamespace(ALL="all")
-    filters.event_message_type = filters.on_llm_request = decorator
+    filters.event_message_type = filters.on_llm_request = filters.on_waiting_llm_request = decorator
+    class FakeMessageChain:
+        def message(self, text):
+            self.text = text
+            return self
+
     modules = {
         "astrbot": {},
         "astrbot.api": {"AstrBotConfig": dict, "FunctionTool": FakeFunctionTool, "logger": Mock()},
-        "astrbot.api.event": {"AstrMessageEvent": FakeEvent, "filter": filters},
+        "astrbot.api.event": {"AstrMessageEvent": FakeEvent, "MessageChain": FakeMessageChain, "filter": filters},
         "astrbot.api.event.filter": vars(filters),
         "astrbot.api.provider": {"ProviderRequest": SimpleNamespace},
         "astrbot.api.star": {"Context": SimpleNamespace, "Star": FakeStar, "register": decorator},
         "astrbot.core": {},
+        "astrbot.core.star": {},
+        "astrbot.core.star.session_llm_manager": {"SessionServiceManager": SimpleNamespace(
+            should_process_llm_request=AsyncMock(return_value=True),
+        )},
         "astrbot.core.agent": {},
         "astrbot.core.agent.message": {"TextPart": FakeTextPart},
         "astrbot.core.agent.run_context": {"ContextWrapper": FakeFunctionTool},
@@ -215,12 +233,12 @@ def _load_plugin():
         return importlib.import_module("astrbot_plugin_youabode.main")
 
 
-class PluginTests(unittest.IsolatedAsyncioTestCase):
+class PluginSetup:
     async def asyncSetUp(self):
         self.main = _load_plugin()
         self.manager = Mock()
         self.context = SimpleNamespace(
-            add_llm_tools=Mock(), get_llm_tool_manager=lambda: self.manager,
+            add_llm_tools=Mock(), get_llm_tool_manager=lambda: self.manager, get_config=Mock(return_value={}),
         )
         self.meta = {
             "apiMajor": 1, "ready": True, "published": True,
@@ -244,6 +262,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             system_prompt="原人设", extra_user_content_parts=[], func_tool=FakeToolSet(tools),
         )
 
+
+class PluginTests(PluginSetup, unittest.IsolatedAsyncioTestCase):
     async def test_status_yields_before_stopping_event(self):
         self.client.post_ingress.return_value = {"decision": "reply", "replyText": "正在客厅阅读"}
         event = FakeEvent()

@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 from typing import Any
 
@@ -7,8 +8,15 @@ import httpx
 logger = logging.getLogger(__name__)
 
 
+def _bounded_utf16(value: str, limit: int) -> str:
+    return value[:limit].encode("utf-16-le", errors="surrogatepass")[:2 * limit].decode(
+        "utf-16-le", errors="ignore"
+    )
+
+
 class YouAbodeClient:
     def __init__(self, base_url: str, api_token: str, timeout_ms: int = 500):
+        self._route_key = api_token.encode("utf-8")
         self._timeout = max(0.05, float(timeout_ms) / 1000.0)
         self._http = httpx.AsyncClient(
             base_url=base_url,
@@ -50,10 +58,41 @@ class YouAbodeClient:
             body["text"] = text
         if actor_label:
             # Zod 按 UTF-16 码元校验长度，截断时保留完整字符。
-            body["actorLabel"] = actor_label[:256].encode("utf-16-le", errors="surrogatepass")[:512].decode(
-                "utf-16-le", errors="ignore"
-            )
+            body["actorLabel"] = _bounded_utf16(actor_label, 256)
         return await self._request("POST", "/v1/ingress", json=body)
+
+    def mailbox_scope(self, origin: str) -> str:
+        return hmac.digest(self._route_key, b"youabode-l2\0" + origin.encode("utf-8"), "sha256").hex()
+
+    async def get_l2_state(self, *, scope: str) -> dict[str, Any] | None:
+        return await self._request("POST", "/v1/l2/state", json={"scope": scope})
+
+    async def hold_l2_message(
+        self, *, scope: str, epoch: int, event_id: str, text: str, actor_label: str,
+    ) -> dict[str, Any] | None:
+        if _bounded_utf16(text, 2048) != text:
+            return None
+        body = {"scope": scope, "epoch": epoch, "eventId": event_id, "addressed": True, "text": text,
+                "actorLabel": _bounded_utf16(actor_label, 128)}
+        return await self._request("POST", "/v1/l2/ingress", json=body)
+
+    async def force_l2_wake(
+        self, *, scope: str, epoch: int, event_id: str, actor_label: str,
+    ) -> dict[str, Any] | None:
+        body = {"scope": scope, "epoch": epoch, "eventId": event_id, "actorLabel": _bounded_utf16(actor_label, 128),
+                "claimPending": True}
+        return await self._request("POST", "/v1/l2/wake", json=body)
+
+    async def settle_l2_batch(
+        self, *, scope: str, epoch: int, receipt: str, outcome: str,
+    ) -> bool:
+        body = {"scope": scope, "epoch": epoch, "receipt": receipt, "outcome": outcome}
+        for _ in range(2):
+            response = await self._request("POST", "/v1/l2/settle", json=body)
+            if (response or {}).get("applied") is True:
+                return True
+        logger.warning("筑由代收投递结果登记失败")
+        return False
 
     async def get_context(
         self, *, scope: str, turn_id: str, mode: str = "snapshot", layout: str = "split",

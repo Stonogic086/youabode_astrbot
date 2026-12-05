@@ -25,6 +25,11 @@
     "type": "bool",
     "default": true
   },
+  "enable_l2": {
+    "description": "启用免打扰代收和强制唤醒（需要 Sidecar 支持 L2）",
+    "type": "bool",
+    "default": true
+  },
   "enable_move": {
     "description": "是否向模型提供 position_move 工具",
     "type": "bool",

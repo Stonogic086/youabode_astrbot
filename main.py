@@ -4,7 +4,7 @@ import time
 
 import httpx
 from astrbot.api import AstrBotConfig, FunctionTool, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
@@ -17,11 +17,24 @@ from .client import YouAbodeClient
 from .ingress import (
     MOVE_TOOL_NAME,
     classify_message,
+    has_single_mention,
+    literal_command,
+    mailbox_text,
+    matches_model_wake_prefix,
     resolve_call_id,
     resolve_scope,
     resolve_turn_id,
     sanitize_tool_parameters,
 )
+from .wake_reply import generate_wake_reply, qq_chat_target, reply_to_wake
+
+
+FORCE_WAKE = "/强制唤醒"
+HOLD_FAILED = "筑由：免打扰拦截信息时，暂存至账本失败，请稍后重试"
+WAKE_UNAVAILABLE = "筑由：强制唤醒暂不可用，请稍后重试"
+AUTHORIZED_EVENT = "youabode_host_admitted"
+RECENT_WAKE_EVENTS = 256
+WAKE_REPLY_TIMEOUT_SECONDS = 90
 
 
 def _bounded_int(value: object, default: int, maximum: int) -> int:
@@ -58,6 +71,7 @@ class YouAbodePlugin(Star):
         self._meta_until = 0.0
         self._meta_lock = asyncio.Lock()
         self._tool: PositionMoveTool | None = None
+        self._wake_events: dict[tuple[str, str], None] = {}
 
     async def initialize(self) -> None:
         if not self.config.get("enabled", True):
@@ -91,6 +105,7 @@ class YouAbodePlugin(Star):
             client = self.client
             self.client = self._meta = None
             self._meta_until = 0.0
+            self._wake_events.clear()
             try:
                 self._remove_move_tool()
             except Exception:
@@ -151,21 +166,37 @@ class YouAbodePlugin(Star):
     @filter.event_message_type(EventMessageType.ALL, priority=100)
     async def intercept_status(self, event: AstrMessageEvent):
         client = self.client
-        if (
-            client is None or not self.config.get("enabled", True)
-            or not self.config.get("enable_cmd", True)
-        ):
+        if client is None or not self.config.get("enabled", True):
             return
 
+        event.set_extra(AUTHORIZED_EVENT, True)
+        if not self.config.get("enable_cmd", True) and not self.config.get("enable_l2", True):
+            return
         commands = (self._meta or {}).get("commands", [{"name": "/状态"}])
+        components = event.get_messages()
+        private = event.is_private_chat()
         shape, addressed, text = classify_message(
-            event.get_messages(),
+            components,
             platform_name=event.get_platform_name(),
-            is_private=event.is_private_chat(),
+            is_private=private,
             self_id=event.get_self_id(),
             is_at_or_wake=event.is_at_or_wake_command,
         )
-        if shape == "other" or not any(command.get("name") == text for command in commands):
+        if literal_command(components, is_private=private) == FORCE_WAKE:
+            origin = await self._l2_origin(event, client)
+            if origin is not None:
+                allowed = addressed and (private or shape == "addressedPlain" and has_single_mention(components))
+                if not allowed or event.get_sender_id() == event.get_self_id():
+                    event.stop_event()
+                    return
+                reply = await self._force_wake(event, client, origin)
+                if reply:
+                    yield event.plain_result(reply)
+                event.stop_event()
+                return
+        if shape == "other":
+            return
+        if not self.config.get("enable_cmd", True) or not any(command.get("name") == text for command in commands):
             return
 
         response = await client.post_ingress(
@@ -182,6 +213,116 @@ class YouAbodePlugin(Star):
             # 调度器在 yield 后先运行发送阶段，再恢复本处理器。
             yield event.plain_result(reply)
             event.stop_event()
+
+    async def _l2_origin(self, event: AstrMessageEvent, client: YouAbodeClient) -> str | None:
+        origin = event.unified_msg_origin
+        if (not self.config.get("enable_l2", True) or not isinstance(origin, str) or not origin.strip()
+                or not qq_chat_target(event)):
+            return None
+        meta = await self._ensure_meta()
+        if client is self.client and meta and (meta.get("features") or {}).get("l2") is True:
+            return origin
+        return None
+
+    @staticmethod
+    def _epoch(state: dict | None) -> int | None:
+        epoch = (state or {}).get("epoch")
+        return epoch if type(epoch) is int and epoch >= 0 else None
+
+    async def _force_wake(self, event: AstrMessageEvent, client: YouAbodeClient, origin: str) -> str:
+        """空串表示命令已消费，其他文本用于发送确定性的命令回执。"""
+        manager = self.context.conversation_manager
+        conversation_id = await manager.get_curr_conversation_id(origin)
+        scope = client.mailbox_scope(origin)
+        epoch = self._epoch(await client.get_l2_state(scope=scope))
+        if epoch is None:
+            return WAKE_UNAVAILABLE
+        if await manager.get_curr_conversation_id(origin) != conversation_id or client is not self.client:
+            return ""
+        event_id = resolve_turn_id(event)
+        key = (scope, event_id)
+        if key in self._wake_events:
+            return ""
+        self._wake_events[key] = None
+        if len(self._wake_events) > RECENT_WAKE_EVENTS:
+            del self._wake_events[next(iter(self._wake_events))]
+        reply = await client.force_l2_wake(
+            scope=scope, epoch=epoch, event_id=event_id, actor_label=event.get_sender_name() or "",
+        )
+        if client is not self.client:
+            return ""
+        if (reply or {}).get("triggered") is True:
+            await self._reply_after_wake(
+                event, client, scope, epoch, event_id, reply, conversation_id=conversation_id,
+            )
+            return ""
+        if not reply:
+            self._wake_events.pop(key, None)
+        text = (reply or {}).get("replyText")
+        return text if isinstance(text, str) and text else WAKE_UNAVAILABLE
+
+    async def _reply_after_wake(self, event, client, scope, epoch, event_id, wake_result, *, conversation_id):
+        batch = wake_result.get("batch") or {}
+        receipt = batch.get("receipt")
+        messages = batch.get("messages", [])
+        manager = self.context.conversation_manager
+        outcome = "defer"
+        try:
+            async with asyncio.timeout(WAKE_REPLY_TIMEOUT_SECONDS):
+                if await manager.get_curr_conversation_id(event.unified_msg_origin) != conversation_id:
+                    return
+                text = await generate_wake_reply(
+                    self.context, client, event, scope=scope, turn_id=event_id, wake=wake_result.get("wakeText"),
+                    messages=messages, conversation_id=conversation_id,
+                )
+                selected = await manager.get_curr_conversation_id(event.unified_msg_origin)
+                if text and selected == conversation_id and client is self.client:
+                    if await reply_to_wake(event, text):
+                        outcome = "delivered"
+        except Exception:
+            logger.warning("筑由强制唤醒回复未完成")
+        finally:
+            if receipt and client is self.client:
+                await client.settle_l2_batch(scope=scope, epoch=epoch, receipt=receipt, outcome=outcome)
+
+    @filter.on_waiting_llm_request(priority=100)
+    async def hold_sleep_message(self, event: AstrMessageEvent) -> None:
+        client = self.client
+        if (client is None or not self.config.get("enabled", True)
+                or not event.get_extra(AUTHORIZED_EVENT) or not event.is_at_or_wake_command
+                or event.get_extra("provider_request") is not None
+                or event.get_sender_id() == event.get_self_id()):
+            return
+        origin = await self._l2_origin(event, client)
+        if origin is None:
+            return
+        # AstrBot 此时已完成命令分发，但还没检查单独配置的模型唤醒前缀。
+        if not matches_model_wake_prefix(
+            self.context.get_config(umo=origin), event.get_platform_name(), event.get_message_str() or "",
+        ):
+            return
+
+        text = mailbox_text(event.get_messages())
+        if not text:
+            return
+        scope = client.mailbox_scope(origin)
+        state = await client.get_l2_state(scope=scope)
+        if not state or state.get("dnd") is not True or client is not self.client:
+            return
+        epoch = self._epoch(state)
+        response = None if epoch is None else await client.hold_l2_message(
+            scope=scope, epoch=epoch, event_id=resolve_turn_id(event), text=text,
+            actor_label=event.get_sender_name() or "",
+        )
+        decision = (response or {}).get("decision")
+        if decision == "pass":
+            return
+        if decision == "held":
+            event.stop_event()
+            return
+        if client is self.client:
+            event.stop_event()
+            await event.send(MessageChain().message(HOLD_FAILED))
 
     @staticmethod
     def _strip_move_tool(req: ProviderRequest) -> None:
