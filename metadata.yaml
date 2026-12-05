@@ -9,3 +9,8 @@ version: v0.1.0
 author: Stonogic086
 repo: https://github.com/Stonogic086/youabode
 astrbot_version: ">=4.0"
+views:
+  - name: house
+    target: plugin_page
+    title: 筑由房屋
+    description: 打开房屋总览、装修和作息

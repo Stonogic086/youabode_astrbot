@@ -76,6 +76,7 @@ class YouAbodePlugin(Star):
         self._meta_until = 0.0
         self._meta_lock = asyncio.Lock()
         self._tool: PositionMoveTool | None = None
+        self._dashboard = None
         self._wake_events: dict[tuple[str, str], None] = {}
         self._routes = MailboxRoutes(self)
         self._mail_worker: asyncio.Task | None = None
@@ -100,6 +101,13 @@ class YouAbodePlugin(Star):
         except (httpx.InvalidURL, TypeError, ValueError, OverflowError):
             logger.warning("筑由 Sidecar 配置无效")
             return
+        if callable(getattr(self.context, "register_web_api", None)):
+            try:
+                from .dashboard import HouseDashboard
+            except ImportError:
+                logger.warning("当前 AstrBot 未提供筑由控制台所需的 Web API")
+            else:
+                self._dashboard = HouseDashboard(self.context, url)
         await self._ensure_meta(force=True)
         if self.config.get("enable_l2", True):
             await self._routes.load()
@@ -111,6 +119,9 @@ class YouAbodePlugin(Star):
             self._tool = None
 
     async def terminate(self) -> None:
+        if self._dashboard is not None:
+            await self._dashboard.close()
+            self._dashboard = None
         if self._mail_worker is not None:
             self._mail_worker.cancel()
             await asyncio.gather(self._mail_worker, return_exceptions=True)
