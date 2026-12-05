@@ -77,11 +77,31 @@ class YouAbodeClient:
         return await self._request("POST", "/v1/l2/ingress", json=body)
 
     async def force_l2_wake(
-        self, *, scope: str, epoch: int, event_id: str, actor_label: str,
+        self, *, scope: str, epoch: int, event_id: str, actor_label: str, limit: int | None = None,
     ) -> dict[str, Any] | None:
         body = {"scope": scope, "epoch": epoch, "eventId": event_id, "actorLabel": _bounded_utf16(actor_label, 128),
                 "claimPending": True}
+        if limit is not None:
+            body["limit"] = limit
         return await self._request("POST", "/v1/l2/wake", json=body)
+
+    async def ready_l2_scopes(self) -> list[dict]:
+        result = await self._request("GET", "/v1/l2/ready")
+        scopes = (result or {}).get("scopes")
+        return scopes if isinstance(scopes, list) else []
+
+    async def claim_l2_batch(
+        self, *, scope: str, epoch: int, request_id: str, trigger: str, limit: int | None = None,
+    ) -> dict[str, Any] | None:
+        body = {"scope": scope, "epoch": epoch, "requestId": request_id, "trigger": trigger}
+        if limit is not None:
+            body["limit"] = limit
+        result = await self._request("POST", "/v1/l2/claim", json=body)
+        return (result or {}).get("batch")
+
+    async def reanchor_l2(self, *, scope: str, epoch: int, change_id: str) -> dict[str, Any] | None:
+        body = {"scope": scope, "epoch": epoch, "changeId": change_id}
+        return await self._request("POST", "/v1/l2/reanchor", json=body)
 
     async def settle_l2_batch(
         self, *, scope: str, epoch: int, receipt: str, outcome: str,

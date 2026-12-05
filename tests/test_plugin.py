@@ -112,6 +112,13 @@ class ClientTests(ClientSetup, unittest.IsolatedAsyncioTestCase):
 class FakeStar:
     def __init__(self, context):
         self.context = context
+        self.kv_data = {}
+
+    async def get_kv_data(self, key, default):
+        return self.kv_data.get(key, default)
+
+    async def put_kv_data(self, key, value):
+        self.kv_data[key] = value
 
 
 class FakeFunctionTool:
@@ -158,6 +165,7 @@ class FakeEvent:
         self._extra = {}
         self.stopped = False
         self.sent = []
+        self.result = None
 
     def get_messages(self):
         return [SimpleNamespace(type="At", qq="qq_official"),
@@ -168,6 +176,9 @@ class FakeEvent:
 
     def get_platform_name(self):
         return "qq_official"
+
+    def get_platform_id(self):
+        return "qq"
 
     def is_private_chat(self):
         return True
@@ -196,12 +207,26 @@ class FakeEvent:
     def stop_event(self):
         self.stopped = True
 
+    def is_stopped(self):
+        return self.stopped
+
+    def get_result(self):
+        return self.result
+
+    def clear_result(self):
+        self.result = None
+
+    def request_llm(self, *, prompt, conversation):
+        return SimpleNamespace(prompt=prompt, conversation=conversation, extra_user_content_parts=[],
+                               func_tool=None, system_prompt="原人设")
+
 
 def _load_plugin():
     decorator = lambda *args, **kwargs: lambda function: function
     filters = ModuleType("astrbot.api.event.filter")
     filters.EventMessageType = SimpleNamespace(ALL="all")
     filters.event_message_type = filters.on_llm_request = filters.on_waiting_llm_request = decorator
+    filters.on_decorating_result = filters.after_message_sent = decorator
     class FakeMessageChain:
         def message(self, text):
             self.text = text
@@ -212,12 +237,23 @@ def _load_plugin():
         "astrbot.api": {"AstrBotConfig": dict, "FunctionTool": FakeFunctionTool, "logger": Mock()},
         "astrbot.api.event": {"AstrMessageEvent": FakeEvent, "MessageChain": FakeMessageChain, "filter": filters},
         "astrbot.api.event.filter": vars(filters),
+        "astrbot.api.platform": {
+            "AstrBotMessage": SimpleNamespace,
+            "MessageMember": lambda sender: SimpleNamespace(user_id=sender),
+            "At": lambda **kw: SimpleNamespace(type="At", **kw),
+            "Plain": lambda text: SimpleNamespace(type="Plain", text=text),
+            "Group": SimpleNamespace,
+            "MessageType": SimpleNamespace(FRIEND_MESSAGE="FriendMessage", GROUP_MESSAGE="GroupMessage"),
+        },
         "astrbot.api.provider": {"ProviderRequest": SimpleNamespace},
         "astrbot.api.star": {"Context": SimpleNamespace, "Star": FakeStar, "register": decorator},
         "astrbot.core": {},
         "astrbot.core.star": {},
         "astrbot.core.star.session_llm_manager": {"SessionServiceManager": SimpleNamespace(
             should_process_llm_request=AsyncMock(return_value=True),
+        )},
+        "astrbot.core.star.session_plugin_manager": {"SessionPluginManager": SimpleNamespace(
+            is_plugin_enabled_for_session=AsyncMock(return_value=True),
         )},
         "astrbot.core.agent": {},
         "astrbot.core.agent.message": {"TextPart": FakeTextPart},
@@ -251,6 +287,7 @@ class PluginSetup:
         }
         self.client = Mock(spec=YouAbodeClient)
         self.client.get_meta.return_value = self.meta
+        self.client.ready_l2_scopes.return_value = []
         self.config = {"enabled": True, "api_token": "fixture-credential"}
         self.plugin = self.main.YouAbodePlugin(self.context, self.config)
         with patch.object(self.main, "YouAbodeClient", return_value=self.client):

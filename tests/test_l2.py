@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -69,28 +70,51 @@ class L2TransportTests(base.ClientSetup, IsolatedAsyncioTestCase):
 class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.client.get_meta.return_value = {**self.meta, "features": {**self.meta["features"], "l2": True}}
+        self.client.get_meta.return_value = {
+            **self.meta, "features": {**self.meta["features"], "l2": True}, "snapshotDefaults": {},
+        }
         await self.plugin._ensure_meta(force=True)
         self.client.mailbox_scope.return_value = "opaque-mailbox"
         self.client.get_l2_state.return_value = {"dnd": True, "epoch": 2}
         self.client.get_context.return_value = {"systemBlock": "全屋说明", "turnBlock": "当前屋况"}
         self.client.settle_l2_batch.return_value = True
+        self.client.claim_l2_batch.return_value = None
         context = self.plugin.context
         context.conversation_manager = SimpleNamespace(
             get_curr_conversation_id=AsyncMock(return_value="fixture-conversation"),
-            get_conversation=AsyncMock(return_value=SimpleNamespace(persona_id="fixture-persona")),
+            get_conversation=AsyncMock(return_value=SimpleNamespace(cid="fixture-conversation")),
+            new_conversation=AsyncMock(return_value="fixture-conversation"),
         )
-        context.persona_manager = SimpleNamespace(
-            resolve_selected_persona=AsyncMock(return_value=("fixture-persona", {"prompt": "原人设"}, None, False)),
-        )
-        context.get_current_chat_provider_id = AsyncMock(return_value="fixture-model")
-        context.llm_generate = AsyncMock(return_value=SimpleNamespace(completion_text="模型的自然回复"))
+        self.requests = []
 
     async def dispatch(self, event):
-        replies = [result async for result in self.plugin.intercept_status(event)]
+        replies = []
+        async for result in self.plugin.intercept_status(event):
+            if isinstance(result, SimpleNamespace):
+                await self.model_turn(event, result)
+            else:
+                replies.append(result)
         if not event.stopped:
             await self.plugin.hold_sleep_message(event)
+            if event.get_extra(self.main.MAIL_TURN):
+                conversation = self.plugin.context.conversation_manager.get_conversation.return_value
+                await self.model_turn(event, event.request_llm(prompt=event._text, conversation=conversation))
         return replies
+
+    async def model_turn(self, event, request):
+        await self.plugin.inject_house_context(event, request)
+        if not event.stopped:
+            self.requests.append(request)
+            if callback := getattr(event, "during_generation", None):
+                callback()
+            text = getattr(event, "model_text", "模型的自然回复")
+            event.result = SimpleNamespace(is_llm_result=lambda: True, get_plain_text=lambda: text)
+            await self.plugin.deliver_mail(event)
+            if event.result is not None and not event.stopped:
+                for segment in getattr(event, "native_segments", [text]):
+                    await event._post_send_one(segment)
+                await self.plugin.confirm_mail_reply(event)
+                event.clear_result()
 
     def event(self, text="睡眠来信", *, components=None, private=True):
         event = FakeEvent(text)
@@ -104,6 +128,17 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         )
         event.post_c2c_message = AsyncMock(return_value=SimpleNamespace(id="fixture-message"))
         event.bot = SimpleNamespace(api=SimpleNamespace(post_group_message=AsyncMock(return_value={"id": "fixture-group-message"})))
+
+        async def post_one(text):
+            payload = {
+                "content": text, "msg_type": 0, "msg_id": event.message_obj.message_id,
+                "msg_seq": 1,
+            }
+            if private:
+                return await event.post_c2c_message(openid="fixture-openid", **payload)
+            return await event.bot.api.post_group_message(group_openid="fixture-group", **payload)
+
+        event._post_send_one = post_one
         return event
 
     async def test_sleep_holds_before_model_without_reply_and_summarizes_attachments(self):
@@ -202,15 +237,18 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         self.assertEqual(await self.dispatch(event), [])
         self.assertTrue(event.stopped)
         self.assertEqual(event.sent, [])
-        generator = self.plugin.context.llm_generate
-        generator.assert_awaited_once()
-        kwargs = generator.await_args.kwargs
-        self.assertEqual(kwargs["chat_provider_id"], "fixture-model")
-        self.assertEqual(json.loads(kwargs["prompt"])["尚未回复的留言"][0]["text"], "睡着时问过的问题")
-        for context in ("原人设", "当前屋况", "全屋说明"):
-            self.assertIn(context, kwargs["system_prompt"])
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertEqual(request.conversation.cid, "fixture-conversation")
+        messages, command = request.prompt.split("\n\n")
+        self.assertEqual(json.loads(messages), self.wake_batch()["batch"]["messages"])
+        self.assertEqual(command, "本会话触发了强制唤醒。")
+        self.assertEqual([part.text for part in request.extra_user_content_parts], ["当前屋况", "本会话刚刚唤醒"])
+        self.assertTrue(all(part._no_save for part in request.extra_user_content_parts))
+        self.assertEqual(request.system_prompt, "原人设\n\n全屋说明")
         self.client.get_context.assert_awaited_once_with(
-            scope="opaque-mailbox", turn_id="m-1", snapshot={"touchActivity": False},
+            scope=event.unified_msg_origin, turn_id="m-1", mode="snapshot", layout="split",
+            snapshot={"touchActivity": False, "maxRecentEvents": 0, "recentWindowHours": 12},
         )
         self.client.settle_l2_batch.assert_awaited_once_with(
             scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="delivered",
@@ -219,16 +257,16 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         self.assertEqual(await self.dispatch(repeated), [])
         self.assertTrue(repeated.stopped)
         repeated.post_c2c_message.assert_not_awaited()
-        generator.assert_awaited_once()
+        self.assertEqual(len(self.requests), 1)
 
     async def test_wake_without_pending_messages_generates_one_model_reply(self):
         self.client.force_l2_wake.return_value = {"triggered": True, "wakeText": "被摇醒", "batch": None}
         event = self.event("/强制唤醒")
         self.assertEqual(await self.dispatch(event), [])
         self.assertTrue(event.stopped)
-        self.plugin.context.llm_generate.assert_awaited_once()
-        prompt = self.plugin.context.llm_generate.await_args.kwargs["prompt"]
-        self.assertEqual(json.loads(prompt), {"唤醒信息": "被摇醒", "尚未回复的留言": []})
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].prompt, "本会话触发了强制唤醒。")
+        self.assertEqual([part.text for part in self.requests[0].extra_user_content_parts], ["当前屋况", "被摇醒"])
         event.post_c2c_message.assert_awaited_once()
         self.client.settle_l2_batch.assert_not_awaited()
 
@@ -241,12 +279,64 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
             scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="defer",
         )
 
+    async def test_wake_waits_for_every_native_segment_before_settling(self):
+        self.client.force_l2_wake.return_value = self.wake_batch()
+        event = self.event("/强制唤醒")
+        event.model_text = "第一段。第二段。"
+        event.native_segments = ["第一段", "第二段"]
+        original = event._post_send_one
+
+        async def acknowledge(**payload):
+            self.client.settle_l2_batch.assert_not_awaited()
+            return {"id": payload["content"]}
+
+        event.post_c2c_message.side_effect = acknowledge
+        await self.dispatch(event)
+        self.assertEqual(
+            [call.kwargs["content"] for call in event.post_c2c_message.await_args_list],
+            ["第一段", "第二段"],
+        )
+        self.assertIs(event._post_send_one, original)
+        self.client.settle_l2_batch.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="delivered",
+        )
+
+    async def test_partial_native_reply_keeps_mail_pending(self):
+        self.client.force_l2_wake.return_value = self.wake_batch()
+        event = self.event("/强制唤醒")
+        event.native_segments = ["第一段", "第二段", "第三段"]
+        event.post_c2c_message.side_effect = [{"id": "first-part"}, None]
+        await self.dispatch(event)
+        self.assertEqual(
+            [call.kwargs["content"] for call in event.post_c2c_message.await_args_list],
+            ["第一段", "第二段"],
+        )
+        self.client.settle_l2_batch.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="defer",
+        )
+
+    async def test_new_conversation_blocks_later_native_segments(self):
+        self.client.force_l2_wake.return_value = self.wake_batch()
+        event = self.event("/强制唤醒")
+        event.native_segments = ["第一段", "第二段"]
+
+        async def switch_after_first_send(**kwargs):
+            self.plugin.context.conversation_manager.get_curr_conversation_id.return_value = "after"
+            return {"id": "first-part"}
+
+        event.post_c2c_message.side_effect = switch_after_first_send
+        await self.dispatch(event)
+        event.post_c2c_message.assert_awaited_once()
+        self.client.settle_l2_batch.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="defer",
+        )
+
     async def test_changed_conversation_during_generation_defers_without_sending(self):
         self.client.force_l2_wake.return_value = self.wake_batch()
-        self.plugin.context.conversation_manager.get_curr_conversation_id.side_effect = [
-            "before", "before", "before", "after",
-        ]
         event = self.event("/强制唤醒")
+        def switch_conversation():
+            self.plugin.context.conversation_manager.get_curr_conversation_id.return_value = "after"
+        event.during_generation = switch_conversation
         self.assertEqual(await self.dispatch(event), [])
         event.post_c2c_message.assert_not_awaited()
         self.client.settle_l2_batch.assert_awaited_once_with(
@@ -259,7 +349,7 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         event = self.event("/强制唤醒")
         self.assertEqual(await self.dispatch(event), [])
         self.assertTrue(event.stopped)
-        self.plugin.context.llm_generate.assert_not_awaited()
+        self.assertEqual(self.requests, [])
         event.post_c2c_message.assert_not_awaited()
         self.client.settle_l2_batch.assert_awaited_once_with(
             scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="defer",
@@ -289,3 +379,78 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
             await self.dispatch(event)
             self.assertFalse(event.stopped)
         self.client.get_l2_state.assert_not_awaited()
+
+    async def test_awake_real_inbound_merges_deferred_mail_and_current_message(self):
+        self.client.hold_l2_message.return_value = {"decision": "held"}
+        await self.dispatch(self.event())
+        self.client.get_l2_state.return_value = {"epoch": 2, "dnd": False}
+        self.client.get_meta.return_value["l2Options"] = {"claimLimit": True}
+        await self.plugin._ensure_meta(force=True)
+        self.client.claim_l2_batch.return_value = self.wake_batch()["batch"]
+        incoming = self.event("用户下一条来信")
+        incoming.message_obj.message_id = "m-next"
+        await self.dispatch(incoming)
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("用户下一条来信", self.requests[0].prompt)
+        self.assertIn("睡着时问过的问题", self.requests[0].prompt)
+        self.client.claim_l2_batch.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, request_id="m-next", trigger="inbound", limit=24,
+        )
+        incoming.post_c2c_message.assert_awaited_once()
+
+    async def test_background_releases_to_stored_route_without_inbound_message_id(self):
+        self.client.hold_l2_message.return_value = {"decision": "held"}
+        await self.dispatch(self.event())
+        self.client.claim_l2_batch.return_value = self.wake_batch()["batch"]
+        outbound = self.event("")
+
+        def submit(event):
+            asyncio.create_task(self.dispatch(event))
+
+        adapter = SimpleNamespace(
+            meta=lambda: SimpleNamespace(name="qq_official"),
+            create_event=lambda raw: outbound,
+            commit_event=submit,
+        )
+        self.plugin.context.get_platform_inst = lambda platform_id: adapter
+        await asyncio.wait_for(
+            self.plugin._release_mailbox(self.client, {"scope": "opaque-mailbox", "epoch": 2}),
+            timeout=1,
+        )
+        self.assertEqual(len(self.requests), 1)
+        outbound.post_c2c_message.assert_awaited_once_with(
+            openid="fixture-openid", content="模型的自然回复", msg_type=0,
+        )
+        self.client.settle_l2_batch.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, receipt="batch-receipt", outcome="delivered",
+        )
+
+    async def test_new_reanchors_only_after_native_confirmation_and_switches_context_scope(self):
+        command = self.event("/new")
+        self.client.reanchor_l2.return_value = {"epoch": 3, "anchorText": "当前屋况"}
+        self.assertEqual([result async for result in self.plugin.intercept_status(command)], [])
+        self.assertFalse(command.stopped)
+        self.assertEqual(self.plugin.house_scope(command), command.unified_msg_origin)
+        self.client.reanchor_l2.assert_not_awaited()
+
+        manager = self.plugin.context.conversation_manager
+        manager.get_curr_conversation_id.return_value = "new-conversation"
+        command.set_extra("_clean_group_context_session", True)
+        await self.plugin.deliver_mail(command)
+        self.client.reanchor_l2.assert_awaited_once_with(
+            scope="opaque-mailbox", epoch=2, change_id="new-conversation",
+        )
+        self.assertEqual(self.plugin.house_scope(command), "opaque-mailbox")
+        self.plugin._routes.routes = {}
+        await self.plugin._routes.load()
+        self.assertEqual(self.plugin.house_scope(command), "opaque-mailbox")
+
+    async def test_failed_sidecar_confirmation_retries_receipt_without_resending(self):
+        self.client.force_l2_wake.return_value = self.wake_batch()
+        self.client.settle_l2_batch.side_effect = [False, True]
+        wake = self.event("/强制唤醒")
+        await self.dispatch(wake)
+        self.assertIsNotNone(self.plugin._routes.get("opaque-mailbox")["settled"])
+        self.assertTrue(await self.plugin._retry_settlement(self.client, "opaque-mailbox"))
+        self.assertIsNone(self.plugin._routes.get("opaque-mailbox")["settled"])
+        wake.post_c2c_message.assert_awaited_once()

@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import re
 import time
 
@@ -12,6 +13,7 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.astr_agent_context import AstrAgentContext
+from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
 from .client import YouAbodeClient
 from .ingress import (
@@ -26,7 +28,8 @@ from .ingress import (
     resolve_turn_id,
     sanitize_tool_parameters,
 )
-from .wake_reply import generate_wake_reply, qq_chat_target, reply_to_wake
+from .mailbox import FORCE_WAKE_INPUT, MAIL_TURN, NEW_CHAT, MailboxRoutes, MailTurn
+from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
 FORCE_WAKE = "/强制唤醒"
@@ -35,6 +38,8 @@ WAKE_UNAVAILABLE = "筑由：强制唤醒暂不可用，请稍后重试"
 AUTHORIZED_EVENT = "youabode_host_admitted"
 RECENT_WAKE_EVENTS = 256
 WAKE_REPLY_TIMEOUT_SECONDS = 90
+MAIL_POLL_SECONDS = 5
+MAIL_DELIVERY = "youabode_native_mail_delivery"
 
 
 def _bounded_int(value: object, default: int, maximum: int) -> int:
@@ -52,7 +57,7 @@ class PositionMoveTool(FunctionTool[AstrAgentContext]):
 
         turn_id = resolve_turn_id(event)
         response = await plugin.client.post_move(
-            scope=resolve_scope(event),
+            scope=plugin.house_scope(event),
             turn_id=turn_id,
             call_id=resolve_call_id(context, event, turn_id),
             args=kwargs,
@@ -72,6 +77,8 @@ class YouAbodePlugin(Star):
         self._meta_lock = asyncio.Lock()
         self._tool: PositionMoveTool | None = None
         self._wake_events: dict[tuple[str, str], None] = {}
+        self._routes = MailboxRoutes(self)
+        self._mail_worker: asyncio.Task | None = None
 
     async def initialize(self) -> None:
         if not self.config.get("enabled", True):
@@ -94,6 +101,9 @@ class YouAbodePlugin(Star):
             logger.warning("筑由 Sidecar 配置无效")
             return
         await self._ensure_meta(force=True)
+        if self.config.get("enable_l2", True):
+            await self._routes.load()
+            self._mail_worker = asyncio.create_task(self._poll_mailboxes())
 
     def _remove_move_tool(self) -> None:
         if self._tool is not None:
@@ -101,6 +111,10 @@ class YouAbodePlugin(Star):
             self._tool = None
 
     async def terminate(self) -> None:
+        if self._mail_worker is not None:
+            self._mail_worker.cancel()
+            await asyncio.gather(self._mail_worker, return_exceptions=True)
+            self._mail_worker = None
         async with self._meta_lock:
             client = self.client
             self.client = self._meta = None
@@ -170,6 +184,14 @@ class YouAbodePlugin(Star):
             return
 
         event.set_extra(AUTHORIZED_EVENT, True)
+        if isinstance(turn := event.get_extra(MAIL_TURN), MailTurn) and turn.trigger == "background":
+            try:
+                if request := await self._mail_request(event, turn):
+                    yield request
+            finally:
+                turn.done.set()
+                event.stop_event()
+            return
         if not self.config.get("enable_cmd", True) and not self.config.get("enable_l2", True):
             return
         commands = (self._meta or {}).get("commands", [{"name": "/状态"}])
@@ -182,7 +204,13 @@ class YouAbodePlugin(Star):
             self_id=event.get_self_id(),
             is_at_or_wake=event.is_at_or_wake_command,
         )
-        if literal_command(components, is_private=private) == FORCE_WAKE:
+        command = literal_command(components, is_private=private)
+        if command == "/new" and addressed and event.get_extra("provider_request") is None:
+            origin = await self._l2_origin(event, client)
+            if origin is not None:
+                await self._observe_new_chat(event, client, origin)
+            return
+        if command == FORCE_WAKE:
             origin = await self._l2_origin(event, client)
             if origin is not None:
                 allowed = addressed and (private or shape == "addressedPlain" and has_single_mention(components))
@@ -190,7 +218,15 @@ class YouAbodePlugin(Star):
                     event.stop_event()
                     return
                 reply = await self._force_wake(event, client, origin)
-                if reply:
+                if isinstance(reply, MailTurn):
+                    try:
+                        if request := await self._mail_request(event, reply):
+                            yield request
+                    finally:
+                        if delivery := event.get_extra(MAIL_DELIVERY):
+                            delivery.close()
+                        await self._finish_mail(client, reply)
+                elif reply:
                     yield event.plain_result(reply)
                 event.stop_event()
                 return
@@ -229,11 +265,24 @@ class YouAbodePlugin(Star):
         epoch = (state or {}).get("epoch")
         return epoch if type(epoch) is int and epoch >= 0 else None
 
-    async def _force_wake(self, event: AstrMessageEvent, client: YouAbodeClient, origin: str) -> str:
-        """空串表示命令已消费，其他文本用于发送确定性的命令回执。"""
+    def _claim_options(self) -> dict:
+        options = (self._meta or {}).get("l2Options") or {}
+        return {"limit": 24} if options.get("claimLimit") is True else {}
+
+    def house_scope(self, event: AstrMessageEvent) -> str:
+        origin = resolve_scope(event)
+        if self.client is not None:
+            scope = self.client.mailbox_scope(origin)
+            if self._routes.get(scope).get("reanchored"):
+                return scope
+        return origin
+
+    async def _force_wake(self, event: AstrMessageEvent, client: YouAbodeClient, origin: str) -> MailTurn | str:
         manager = self.context.conversation_manager
         conversation_id = await manager.get_curr_conversation_id(origin)
         scope = client.mailbox_scope(origin)
+        if not await self._prepare_route(event, client, scope, conversation_id):
+            return WAKE_UNAVAILABLE
         epoch = self._epoch(await client.get_l2_state(scope=scope))
         if epoch is None:
             return WAKE_UNAVAILABLE
@@ -247,43 +296,227 @@ class YouAbodePlugin(Star):
         if len(self._wake_events) > RECENT_WAKE_EVENTS:
             del self._wake_events[next(iter(self._wake_events))]
         reply = await client.force_l2_wake(
-            scope=scope, epoch=epoch, event_id=event_id, actor_label=event.get_sender_name() or "",
+            scope=scope, epoch=epoch, event_id=event_id, actor_label=event.get_sender_name() or "", **self._claim_options(),
         )
         if client is not self.client:
             return ""
         if (reply or {}).get("triggered") is True:
-            await self._reply_after_wake(
-                event, client, scope, epoch, event_id, reply, conversation_id=conversation_id,
+            return MailTurn(
+                scope, epoch, conversation_id, "force", reply.get("batch"), reply.get("wakeText") or "",
+                route=self._routes.get(scope).get("route"),
             )
-            return ""
         if not reply:
             self._wake_events.pop(key, None)
         text = (reply or {}).get("replyText")
         return text if isinstance(text, str) and text else WAKE_UNAVAILABLE
 
-    async def _reply_after_wake(self, event, client, scope, epoch, event_id, wake_result, *, conversation_id):
-        batch = wake_result.get("batch") or {}
-        receipt = batch.get("receipt")
-        messages = batch.get("messages", [])
+    async def _mail_request(self, event, turn: MailTurn):
         manager = self.context.conversation_manager
-        outcome = "defer"
+        origin = event.unified_msg_origin
+        if turn.done.is_set() or await manager.get_curr_conversation_id(origin) != turn.conversation_id:
+            return None
+        if turn.conversation_id is None:
+            turn.conversation_id = await manager.new_conversation(origin, event.get_platform_id())
+            await self._routes.update(turn.scope, conversation=turn.conversation_id)
+        conversation = await manager.get_conversation(origin, turn.conversation_id)
+        if conversation is None:
+            return None
+        event.set_extra(MAIL_TURN, turn)
+        event.set_extra("enable_streaming", False)
+        prompt_parts = (turn.pending_text, FORCE_WAKE_INPUT if turn.trigger == "force" else "")
+        return event.request_llm(
+            prompt="\n\n".join(part for part in prompt_parts if part),
+            conversation=conversation,
+        )
+
+    async def _prepare_route(self, event, client, scope, conversation_id) -> bool:
+        route = self._routes.get(scope)
+        if route.get("reset") and not await self._reanchor_if_switched(client, scope, conversation_id):
+            return False
+        target = qq_chat_target(event)
+        if target is None:
+            return False
+        return await self._routes.update(scope, route=qq_route(event, target), conversation=conversation_id)
+
+    async def _observe_new_chat(self, event, client, origin) -> None:
+        scope = client.mailbox_scope(origin)
+        selected = await self.context.conversation_manager.get_curr_conversation_id(origin)
+        if not await self._prepare_route(event, client, scope, selected):
+            return
+        epoch = self._epoch(await client.get_l2_state(scope=scope))
+        if await self._routes.update(scope, reset={"before": selected, "epoch": epoch}):
+            event.set_extra(NEW_CHAT, scope)
+
+    async def _reanchor_if_switched(self, client, scope, selected) -> bool:
+        reset = self._routes.get(scope).get("reset")
+        if not reset:
+            return True
+        if selected is None or selected == reset["before"]:
+            return False
+        expected = reset["epoch"]
+        if expected is None:
+            expected = self._epoch(await client.get_l2_state(scope=scope))
+        if expected is None:
+            return False
+        result = await client.reanchor_l2(scope=scope, epoch=expected, change_id=selected)
+        epoch = self._epoch(result)
+        if epoch is None:
+            return False
+        return await self._routes.update(
+            scope, conversation=selected, reset=None, reanchored=True, settled=None,
+        )
+
+    async def _finish_mail(self, client, turn: MailTurn) -> None:
+        turn.done.set()
+        if turn.receipt and not turn.sent and not turn.deferred and client is self.client:
+            turn.deferred = True
+            await client.settle_l2_batch(scope=turn.scope, epoch=turn.epoch, receipt=turn.receipt, outcome="defer")
+
+    async def _retry_settlement(self, client, scope) -> bool:
+        settled = self._routes.get(scope).get("settled")
+        if not settled:
+            return True
+        if await client.settle_l2_batch(scope=scope, epoch=settled["epoch"], receipt=settled["receipt"], outcome="delivered"):
+            await self._routes.update(scope, settled=None)
+            return True
+        expires = settled.get("expires")
+        if expires and datetime.fromisoformat(expires) <= datetime.now(timezone.utc):
+            await self._routes.update(scope, settled=None)
+        return False
+
+    async def _can_send_mail(self, event, client, turn: MailTurn) -> bool:
+        selected = await self.context.conversation_manager.get_curr_conversation_id(event.unified_msg_origin)
+        return (
+            client is self.client and not turn.done.is_set() and not event.is_stopped()
+            and selected == turn.conversation_id and not self._routes.get(turn.scope).get("reset")
+        )
+
+    @filter.on_decorating_result(priority=-100)
+    async def deliver_mail(self, event: AstrMessageEvent):
+        client = self.client
+        if client is None:
+            return
+        if (scope := event.get_extra(NEW_CHAT)) and event.get_extra("_clean_group_context_session"):
+            selected = await self.context.conversation_manager.get_curr_conversation_id(event.unified_msg_origin)
+            await self._reanchor_if_switched(client, scope, selected)
+        turn = event.get_extra(MAIL_TURN)
+        if not isinstance(turn, MailTurn):
+            return
+        result = event.get_result()
+        if result is None or not result.is_llm_result():
+            return
+        if turn.sent or turn.done.is_set() or event.is_stopped():
+            event.clear_result()
+            return
+        if turn.trigger != "background":
+            if (
+                turn.route and event.message_obj.message_id and qq_chat_target(event) == turn.route["target"]
+                and callable(getattr(event, "_post_send_one", None))
+                and await self._can_send_mail(event, client, turn)
+            ):
+                if event.get_extra(MAIL_DELIVERY) is None:
+                    event.set_extra(MAIL_DELIVERY, NativeMailDelivery(
+                        event, lambda: self._can_send_mail(event, client, turn),
+                    ))
+                return
+            event.clear_result()
+            await self._settle_mail_reply(event, client, turn)
+            return
+
+        text = result.get_plain_text().strip()
+        event.clear_result()
         try:
-            async with asyncio.timeout(WAKE_REPLY_TIMEOUT_SECONDS):
-                if await manager.get_curr_conversation_id(event.unified_msg_origin) != conversation_id:
-                    return
-                text = await generate_wake_reply(
-                    self.context, client, event, scope=scope, turn_id=event_id, wake=wake_result.get("wakeText"),
-                    messages=messages, conversation_id=conversation_id,
-                )
-                selected = await manager.get_curr_conversation_id(event.unified_msg_origin)
-                if text and selected == conversation_id and client is self.client:
-                    if await reply_to_wake(event, text):
-                        outcome = "delivered"
+            if text and turn.route and await self._can_send_mail(event, client, turn):
+                turn.sent = await send_proactive_mail_reply(event, turn.route, text)
         except Exception:
-            logger.warning("筑由强制唤醒回复未完成")
+            logger.warning("筑由代收回复发送失败")
+        await self._settle_mail_reply(event, client, turn)
+
+    @filter.after_message_sent(priority=100)
+    async def confirm_mail_reply(self, event: AstrMessageEvent) -> None:
+        delivery = event.get_extra(MAIL_DELIVERY)
+        if not isinstance(delivery, NativeMailDelivery):
+            return
+        delivery.close()
+        event.set_extra(MAIL_DELIVERY, None)
+        client = self.client
+        turn = event.get_extra(MAIL_TURN)
+        if client is not None and isinstance(turn, MailTurn):
+            turn.sent = delivery.confirmed is True and await self._can_send_mail(event, client, turn)
+            await self._settle_mail_reply(event, client, turn)
+
+    async def _settle_mail_reply(self, event, client, turn: MailTurn) -> None:
+        if turn.sent and turn.receipt:
+            saved = await self._routes.update(turn.scope, settled={
+                "epoch": turn.epoch, "receipt": turn.receipt, "expires": turn.batch.get("expiresAt"),
+            })
+            if saved:
+                await self._retry_settlement(client, turn.scope)
+            else:
+                await client.settle_l2_batch(
+                    scope=turn.scope, epoch=turn.epoch, receipt=turn.receipt, outcome="delivered",
+                )
+        if not turn.sent:
+            event.stop_event()
+            await self._finish_mail(client, turn)
+
+    async def _poll_mailboxes(self) -> None:
+        while self.client is not None and self.config.get("enable_l2", True):
+            try:
+                meta = await self._ensure_meta()
+                client = self.client
+                if client and meta and (meta.get("features") or {}).get("l2"):
+                    for scope, route in list(self._routes.routes.items()):
+                        if route.get("settled"):
+                            await self._retry_settlement(client, scope)
+                    for ready in await client.ready_l2_scopes():
+                        await self._release_mailbox(client, ready)
+            except Exception:
+                logger.warning("筑由代收后台检查失败")
+            await asyncio.sleep(MAIL_POLL_SECONDS)
+
+    async def _release_mailbox(self, client, ready) -> None:
+        scope, epoch = ready.get("scope"), self._epoch(ready)
+        state = self._routes.get(scope)
+        route = state.get("route")
+        if not route or epoch is None or state.get("settled"):
+            return
+        origin = route["origin"]
+        if client.mailbox_scope(origin) != scope or not await SessionPluginManager.is_plugin_enabled_for_session(
+            origin, "astrbot_plugin_youabode",
+        ):
+            return
+        config = self.context.get_config(umo=origin)
+        plugin_set = config.get("plugin_set", ["*"])
+        if plugin_set != ["*"] and "astrbot_plugin_youabode" not in plugin_set:
+            return
+        selected = await self.context.conversation_manager.get_curr_conversation_id(origin)
+        if state.get("reset"):
+            await self._reanchor_if_switched(client, scope, selected)
+            return
+        if selected != state.get("conversation"):
+            return
+        platform = self.context.get_platform_inst(route["platform"])
+        if platform is None or platform.meta().name != "qq_official":
+            return
+        event = background_event(platform, route)
+        if event is None:
+            return
+        batch = await client.claim_l2_batch(
+            scope=scope, epoch=epoch, request_id=resolve_turn_id(event), trigger="background", **self._claim_options(),
+        )
+        if not batch:
+            return
+        turn = MailTurn(scope, epoch, selected, "background", batch=batch, route=route)
+        event.set_extra(MAIL_TURN, turn)
+        try:
+            platform.commit_event(event)
+            async with asyncio.timeout(WAKE_REPLY_TIMEOUT_SECONDS):
+                await turn.done.wait()
+        except TimeoutError:
+            event.stop_event()
         finally:
-            if receipt and client is self.client:
-                await client.settle_l2_batch(scope=scope, epoch=epoch, receipt=receipt, outcome=outcome)
+            await self._finish_mail(client, turn)
 
     @filter.on_waiting_llm_request(priority=100)
     async def hold_sleep_message(self, event: AstrMessageEvent) -> None:
@@ -306,10 +539,25 @@ class YouAbodePlugin(Star):
         if not text:
             return
         scope = client.mailbox_scope(origin)
+        if event.get_extra(NEW_CHAT) or literal_command(event.get_messages(), is_private=event.is_private_chat()) == "/new":
+            if event.get_extra(NEW_CHAT):
+                await self._routes.update(scope, reset=None)
+            return
+        conversation = await self.context.conversation_manager.get_curr_conversation_id(origin)
+        if self._routes.get(scope).get("reset"):
+            await self._reanchor_if_switched(client, scope, conversation)
         state = await client.get_l2_state(scope=scope)
-        if not state or state.get("dnd") is not True or client is not self.client:
+        if not state or client is not self.client:
             return
         epoch = self._epoch(state)
+        if state.get("dnd") is not True:
+            if epoch is not None:
+                await self._attach_inbound_mail(event, client, scope, epoch, conversation)
+            return
+        if not await self._prepare_route(event, client, scope, conversation):
+            event.stop_event()
+            await event.send(MessageChain().message(HOLD_FAILED))
+            return
         response = None if epoch is None else await client.hold_l2_message(
             scope=scope, epoch=epoch, event_id=resolve_turn_id(event), text=text,
             actor_label=event.get_sender_name() or "",
@@ -324,6 +572,25 @@ class YouAbodePlugin(Star):
             event.stop_event()
             await event.send(MessageChain().message(HOLD_FAILED))
 
+    async def _attach_inbound_mail(self, event, client, scope, epoch, conversation):
+        known = self._routes.get(scope)
+        if not await self._retry_settlement(client, scope):
+            return
+        if known and known.get("conversation") is not None and known["conversation"] != conversation:
+            return
+        if known and known.get("reset"):
+            return
+        batch = await client.claim_l2_batch(
+            scope=scope, epoch=epoch, request_id=resolve_turn_id(event), trigger="inbound", **self._claim_options(),
+        )
+        if batch and await self._prepare_route(event, client, scope, conversation):
+            event.set_extra(MAIL_TURN, MailTurn(
+                scope, epoch, conversation, "inbound", batch=batch, route=self._routes.get(scope).get("route"),
+            ))
+            event.set_extra("enable_streaming", False)
+        elif batch and isinstance(receipt := batch.get("receipt"), str):
+            await client.settle_l2_batch(scope=scope, epoch=epoch, receipt=receipt, outcome="defer")
+
     @staticmethod
     def _strip_move_tool(req: ProviderRequest) -> None:
         if req.func_tool is not None and req.func_tool.tools:
@@ -335,6 +602,22 @@ class YouAbodePlugin(Star):
         self._strip_move_tool(req)
         if client is None or not self.config.get("enabled", True):
             return
+        turn = event.get_extra(MAIL_TURN)
+        if isinstance(turn, MailTurn):
+            current = await self.context.conversation_manager.get_curr_conversation_id(event.unified_msg_origin)
+            request_conversation = getattr(getattr(req, "conversation", None), "cid", None)
+            if self._routes.get(turn.scope).get("reset") or current != request_conversation or (
+                turn.conversation_id is not None and current != turn.conversation_id
+            ):
+                event.stop_event()
+                if turn.trigger == "inbound":
+                    await self._finish_mail(client, turn)
+                return
+            turn.conversation_id = current
+            await self._routes.update(turn.scope, conversation=current)
+            if turn.trigger == "inbound" and turn.pending_text:
+                req.prompt = "\n\n".join(part for part in (turn.pending_text, req.prompt) if part)
+            req.func_tool = None
         meta = await self._ensure_meta()
         if not meta or not meta.get("published"):
             return
@@ -346,8 +629,12 @@ class YouAbodePlugin(Star):
                     "recentWindowHours": _bounded_int(self.config.get("snapshot_recent_window_hours"), 12, 24),
                     "maxRecentEvents": _bounded_int(self.config.get("snapshot_max_recent_events"), 8, 20),
                 }
+                if isinstance(turn, MailTurn):
+                    options["snapshot"]["touchActivity"] = False
+                    if turn.wake_text:
+                        options["snapshot"]["maxRecentEvents"] = 0
             response = await client.get_context(
-                scope=resolve_scope(event), turn_id=resolve_turn_id(event),
+                scope=self.house_scope(event), turn_id=resolve_turn_id(event),
                 mode="snapshot", layout="split", **options,
             )
             if response is None or client is not self.client:
@@ -360,9 +647,11 @@ class YouAbodePlugin(Star):
             turn_block = response.get("turnBlock")
             if isinstance(turn_block, str) and turn_block:
                 req.extra_user_content_parts.append(TextPart(text=turn_block).mark_as_temp())
+            if isinstance(turn, MailTurn) and turn.wake_text:
+                req.extra_user_content_parts.append(TextPart(text=turn.wake_text).mark_as_temp())
             event.set_extra("youabode_ctx_injected", True)
 
-        if self._move_available():
+        if not isinstance(turn, MailTurn) and self._move_available():
             if req.func_tool is None:
                 req.func_tool = ToolSet()
             req.func_tool.add_tool(self._tool)
