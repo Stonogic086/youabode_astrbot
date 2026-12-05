@@ -1,16 +1,11 @@
 {
-  "enabled": {
-    "description": "是否启用筑由物理房屋接入",
-    "type": "bool",
-    "default": true
-  },
   "base_url": {
-    "description": "YouAbode Sidecar 基础地址",
+    "description": "外部 YouAbode Sidecar 地址（选填）",
     "type": "string",
-    "default": "http://127.0.0.1:18790"
+    "default": ""
   },
   "api_token": {
-    "description": "Sidecar Bearer 机器凭证（HOUSE_API_TOKEN）",
+    "description": "外部 Sidecar 访问凭证（选填，HOUSE_API_TOKEN）",
     "type": "string",
     "default": "",
     "obvious_hint": true
@@ -19,21 +14,6 @@
     "description": "单次 HTTP 请求超时（毫秒，最小 50 毫秒）",
     "type": "int",
     "default": 500
-  },
-  "enable_cmd": {
-    "description": "是否拦截 /状态 并直接回复（0 Token）",
-    "type": "bool",
-    "default": true
-  },
-  "enable_l2": {
-    "description": "启用免打扰代收和强制唤醒（需要 Sidecar 支持 L2）",
-    "type": "bool",
-    "default": true
-  },
-  "enable_move": {
-    "description": "是否向模型提供 position_move 工具",
-    "type": "bool",
-    "default": true
   },
   "snapshot_recent_window_hours": {
     "description": "近期动态回溯时间窗（小时，0 表示关闭，范围 0-24）",

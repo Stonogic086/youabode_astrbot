@@ -246,7 +246,7 @@ def _load_plugin():
             "MessageType": SimpleNamespace(FRIEND_MESSAGE="FriendMessage", GROUP_MESSAGE="GroupMessage"),
         },
         "astrbot.api.provider": {"ProviderRequest": SimpleNamespace},
-        "astrbot.api.star": {"Context": SimpleNamespace, "Star": FakeStar, "register": decorator},
+        "astrbot.api.star": {"Context": SimpleNamespace, "Star": FakeStar, "StarTools": SimpleNamespace()},
         "astrbot.core": {},
         "astrbot.core.star": {},
         "astrbot.core.star.session_llm_manager": {"SessionServiceManager": SimpleNamespace(
@@ -288,7 +288,13 @@ class PluginSetup:
         self.client = Mock(spec=YouAbodeClient)
         self.client.get_meta.return_value = self.meta
         self.client.ready_l2_scopes.return_value = []
-        self.config = {"enabled": True, "api_token": "fixture-credential"}
+        self.config = {
+            "api_token": "fixture-credential",
+            "enabled": False,
+            "enable_cmd": False,
+            "enable_move": False,
+            "enable_l2": False,
+        }
         self.plugin = self.main.YouAbodePlugin(self.context, self.config)
         with patch.object(self.main, "YouAbodeClient", return_value=self.client):
             await self.plugin.initialize()
@@ -301,6 +307,19 @@ class PluginSetup:
 
 
 class PluginTests(PluginSetup, unittest.IsolatedAsyncioTestCase):
+    async def test_new_install_starts_managed_sidecar_and_stops_it_on_unload(self):
+        await self.plugin.terminate()
+        self.plugin.config = {"base_url": "", "api_token": ""}
+        managed = Mock(start=AsyncMock(return_value=("http://127.0.0.1:40123", "fixture-credential")), close=AsyncMock())
+        with patch.object(self.main, "ManagedSidecar", return_value=managed), patch.object(
+            self.main.StarTools, "get_data_dir", return_value="fixture-directory", create=True,
+        ), patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
+            await self.plugin.initialize()
+        managed.start.assert_awaited_once_with("fixture-directory")
+        client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500)
+        await self.plugin.terminate()
+        managed.close.assert_awaited_once()
+
     async def test_status_yields_before_stopping_event(self):
         self.client.post_ingress.return_value = {"decision": "reply", "replyText": "正在客厅阅读"}
         event = FakeEvent()

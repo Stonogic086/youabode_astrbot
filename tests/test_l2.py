@@ -369,15 +369,12 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         self.assertEqual(await self.dispatch(self.event("/状态")), [("plain", "正在睡觉")])
         self.client.hold_l2_message.assert_not_awaited()
 
-    async def test_opt_out_and_legacy_sidecar_keep_existing_route(self):
-        for opt_out in (True, False):
-            self.plugin.config["enable_l2"] = not opt_out
-            if not opt_out:
-                self.client.get_meta.return_value = {"apiMajor": 1, "ready": True, "published": True, "features": {}}
-                await self.plugin._ensure_meta(force=True)
-            event = self.event()
-            await self.dispatch(event)
-            self.assertFalse(event.stopped)
+    async def test_legacy_sidecar_keeps_existing_route(self):
+        self.client.get_meta.return_value = {"apiMajor": 1, "ready": True, "published": True, "features": {}}
+        await self.plugin._ensure_meta(force=True)
+        event = self.event()
+        await self.dispatch(event)
+        self.assertFalse(event.stopped)
         self.client.get_l2_state.assert_not_awaited()
 
     async def test_awake_real_inbound_merges_deferred_mail_and_current_message(self):

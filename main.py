@@ -8,7 +8,7 @@ from astrbot.api import AstrBotConfig, FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import ToolSet
@@ -29,6 +29,7 @@ from .ingress import (
     sanitize_tool_parameters,
 )
 from .mailbox import FORCE_WAKE_INPUT, MAIL_TURN, NEW_CHAT, MailboxRoutes, MailTurn
+from .managed_sidecar import ManagedSidecar, ManagedSidecarError
 from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
@@ -40,6 +41,7 @@ RECENT_WAKE_EVENTS = 256
 WAKE_REPLY_TIMEOUT_SECONDS = 90
 MAIL_POLL_SECONDS = 5
 MAIL_DELIVERY = "youabode_native_mail_delivery"
+DEFAULT_EXTERNAL_URL = "http://127.0.0.1:18790"
 
 
 def _bounded_int(value: object, default: int, maximum: int) -> int:
@@ -66,7 +68,6 @@ class PositionMoveTool(FunctionTool[AstrAgentContext]):
         return feedback if isinstance(feedback, str) and feedback else "房屋服务暂时不可用，请稍后再试。"
 
 
-@register("astrbot_plugin_youabode", "Stonogic086", "筑由房屋适配", "v0.1.0")
 class YouAbodePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -77,41 +78,64 @@ class YouAbodePlugin(Star):
         self._meta_lock = asyncio.Lock()
         self._tool: PositionMoveTool | None = None
         self._dashboard = None
+        self._managed_sidecar: ManagedSidecar | None = None
         self._wake_events: dict[tuple[str, str], None] = {}
         self._routes = MailboxRoutes(self)
         self._mail_worker: asyncio.Task | None = None
 
     async def initialize(self) -> None:
-        if not self.config.get("enabled", True):
-            return
-        base_url = self.config.get("base_url", "http://127.0.0.1:18790")
+        base_url = self.config.get("base_url", "")
         token = self.config.get("api_token", "")
-        if not isinstance(token, str):
+        if not isinstance(token, str) or not isinstance(base_url, str):
+            logger.warning("筑由 Sidecar 配置无效")
             return
-        token = token.strip()
+        base_url, token = base_url.strip(), token.strip()
+        if base_url in ("", DEFAULT_EXTERNAL_URL) and not token:
+            managed = ManagedSidecar()
+            try:
+                base_url, token = await managed.start(StarTools.get_data_dir("astrbot_plugin_youabode"))
+            except ManagedSidecarError as exc:
+                logger.warning("%s", exc)
+                return
+            except (OSError, RuntimeError, ValueError):
+                logger.warning("筑由插件数据目录不可用")
+                return
+            self._managed_sidecar = managed
         try:
+            base_url = base_url or DEFAULT_EXTERNAL_URL
             url = httpx.URL(base_url)
             if (
                 url.scheme not in ("http", "https") or not url.host
                 or url.userinfo or url.query or url.fragment
                 or not re.fullmatch(r"[\x21-\x2b\x2d-\x7e]+", token)
             ):
+                logger.warning("筑由 Sidecar 地址或凭证无效")
+                await self._close_managed_sidecar()
                 return
             self.client = YouAbodeClient(base_url, token, self.config.get("timeout_ms", 500))
         except (httpx.InvalidURL, TypeError, ValueError, OverflowError):
             logger.warning("筑由 Sidecar 配置无效")
+            await self._close_managed_sidecar()
             return
-        if callable(getattr(self.context, "register_web_api", None)):
-            try:
-                from .dashboard import HouseDashboard
-            except ImportError:
-                logger.warning("当前 AstrBot 未提供筑由控制台所需的 Web API")
-            else:
-                self._dashboard = HouseDashboard(self.context, url)
-        await self._ensure_meta(force=True)
-        if self.config.get("enable_l2", True):
+        try:
+            if callable(getattr(self.context, "register_web_api", None)):
+                try:
+                    from .dashboard import HouseDashboard
+                except ImportError:
+                    logger.warning("当前 AstrBot 未提供筑由控制台所需的 Web API")
+                else:
+                    self._dashboard = HouseDashboard(self.context, url)
+            await self._ensure_meta(force=True)
             await self._routes.load()
             self._mail_worker = asyncio.create_task(self._poll_mailboxes())
+        except (Exception, asyncio.CancelledError):
+            await self.terminate()
+            raise
+
+    async def _close_managed_sidecar(self) -> None:
+        managed, self._managed_sidecar = self._managed_sidecar, None
+        if managed is not None:
+            await managed.close()
 
     def _remove_move_tool(self) -> None:
         if self._tool is not None:
@@ -119,6 +143,12 @@ class YouAbodePlugin(Star):
             self._tool = None
 
     async def terminate(self) -> None:
+        try:
+            await self._close_plugin_resources()
+        finally:
+            await self._close_managed_sidecar()
+
+    async def _close_plugin_resources(self) -> None:
         if self._dashboard is not None:
             await self._dashboard.close()
             self._dashboard = None
@@ -161,7 +191,7 @@ class YouAbodePlugin(Star):
 
     def _sync_move_tool(self, meta: dict) -> None:
         features = meta.get("features") or {}
-        if not (self.config.get("enable_move", True) and features.get("move")):
+        if not features.get("move"):
             self._remove_move_tool()
             return
 
@@ -183,15 +213,14 @@ class YouAbodePlugin(Star):
 
     def _move_available(self) -> bool:
         return bool(
-            self.client is not None and self.config.get("enabled", True)
-            and self.config.get("enable_move", True) and (self._meta or {}).get("published")
+            self.client is not None and (self._meta or {}).get("published")
             and self._tool is not None and self._tool.active
         )
 
     @filter.event_message_type(EventMessageType.ALL, priority=100)
     async def intercept_status(self, event: AstrMessageEvent):
         client = self.client
-        if client is None or not self.config.get("enabled", True):
+        if client is None:
             return
 
         event.set_extra(AUTHORIZED_EVENT, True)
@@ -202,8 +231,6 @@ class YouAbodePlugin(Star):
             finally:
                 turn.done.set()
                 event.stop_event()
-            return
-        if not self.config.get("enable_cmd", True) and not self.config.get("enable_l2", True):
             return
         commands = (self._meta or {}).get("commands", [{"name": "/状态"}])
         components = event.get_messages()
@@ -243,7 +270,7 @@ class YouAbodePlugin(Star):
                 return
         if shape == "other":
             return
-        if not self.config.get("enable_cmd", True) or not any(command.get("name") == text for command in commands):
+        if not any(command.get("name") == text for command in commands):
             return
 
         response = await client.post_ingress(
@@ -263,8 +290,7 @@ class YouAbodePlugin(Star):
 
     async def _l2_origin(self, event: AstrMessageEvent, client: YouAbodeClient) -> str | None:
         origin = event.unified_msg_origin
-        if (not self.config.get("enable_l2", True) or not isinstance(origin, str) or not origin.strip()
-                or not qq_chat_target(event)):
+        if not isinstance(origin, str) or not origin.strip() or not qq_chat_target(event):
             return None
         meta = await self._ensure_meta()
         if client is self.client and meta and (meta.get("features") or {}).get("l2") is True:
@@ -472,7 +498,7 @@ class YouAbodePlugin(Star):
             await self._finish_mail(client, turn)
 
     async def _poll_mailboxes(self) -> None:
-        while self.client is not None and self.config.get("enable_l2", True):
+        while self.client is not None:
             try:
                 meta = await self._ensure_meta()
                 client = self.client
@@ -532,8 +558,7 @@ class YouAbodePlugin(Star):
     @filter.on_waiting_llm_request(priority=100)
     async def hold_sleep_message(self, event: AstrMessageEvent) -> None:
         client = self.client
-        if (client is None or not self.config.get("enabled", True)
-                or not event.get_extra(AUTHORIZED_EVENT) or not event.is_at_or_wake_command
+        if (client is None or not event.get_extra(AUTHORIZED_EVENT) or not event.is_at_or_wake_command
                 or event.get_extra("provider_request") is not None
                 or event.get_sender_id() == event.get_self_id()):
             return
@@ -611,7 +636,7 @@ class YouAbodePlugin(Star):
     async def inject_house_context(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         client = self.client
         self._strip_move_tool(req)
-        if client is None or not self.config.get("enabled", True):
+        if client is None:
             return
         turn = event.get_extra(MAIL_TURN)
         if isinstance(turn, MailTurn):

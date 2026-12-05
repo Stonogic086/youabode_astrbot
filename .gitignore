@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 .DS_Store
+AGENTS.local.md
+.env*
+astrbot_plugin_youabode_config.json
