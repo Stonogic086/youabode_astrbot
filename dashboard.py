@@ -100,6 +100,17 @@ class HouseDashboard:
             return error_response("无法加载筑由控制台资源", status_code=502)
         return json_response({"source": response.text})
 
+    def _sync_debug(self, route: str, body: object) -> None:
+        if route == "logs/debug" and isinstance(body, dict):
+            debug = body
+        elif route == "logs" and isinstance(body, dict):
+            debug = body.get("debug")
+        else:
+            return
+        if isinstance(debug, dict) and type(debug.get("enabled")) is bool:
+            expires_at = debug.get("expiresAt")
+            self.logs.set_debug(debug["enabled"], expires_at if type(expires_at) is int else None)
+
     async def console_request(self):
         user = self._dashboard_user()
         if not user or not self._same_origin():
@@ -148,11 +159,14 @@ class HouseDashboard:
         if route == "export/l3" and status == 200 and response.headers.get("content-type") == "image/png":
             return json_response({"httpStatus": status, "png": base64.b64encode(response.content).decode("ascii")})
         try:
-            return json_response({"httpStatus": status, "body": response.json()})
+            data = response.json()
         except ValueError:
             if status != 502:
                 self.logs.record("bridge_failed", route=f"/api/house/{route}", status=502)
             return json_response({"httpStatus": 502, "body": {"message": "房屋服务响应格式不正确"}})
+        if status == 200:
+            self._sync_debug(route, data)
+        return json_response({"httpStatus": status, "body": data})
 
     async def events(self):
         user, session = self._dashboard_user(), request.query.get("session", "")
@@ -167,6 +181,17 @@ class HouseDashboard:
                 self.logs.record("bridge_failed", route="/api/house/events", status=502)
                 return error_response("房屋动态暂时不可用", status_code=502)
         return stream_response(self._relay(response), headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+    def _sync_debug_from_frame(self, frame: bytes) -> None:
+        data = b"\n".join(line[5:].removeprefix(b" ") for line in frame.split(b"\n") if line.startswith(b"data:"))
+        try:
+            entry = json.loads(data)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(entry, dict) and entry.get("module") == "console":
+            meta = entry.get("meta")
+            if isinstance(meta, dict) and type(meta.get("enabled")) is bool and not meta["enabled"]:
+                self.logs.set_debug(False)
 
     async def _relay(self, response):
         upstream = _frames(response) if response is not None else None
@@ -192,6 +217,8 @@ class HouseDashboard:
                             yield b"\n\nevent: youabode.disconnect\ndata: {}\n\n"
                             return
                         core = asyncio.create_task(anext(upstream, None))
+                        if frame.startswith(b"event: log\n"):
+                            self._sync_debug_from_frame(frame)
                         yield frame
             finally:
                 for task in (adapter, core):

@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 from time import time_ns
 
+DEBUG_DURATION_MS = 30 * 60 * 1000
+
 _EVENTS = {
     "connected": ("info", "lifecycle", "筑由插件已连接 Sidecar", ("mode", "features", "version")),
     "configuration": ("warn", "lifecycle", "筑由插件配置或环境异常", ("reason",)),
@@ -60,7 +62,25 @@ class AdapterLogBuffer:
         self._limit = maxlen
         self._secrets = set()
         self._paths = {str(Path.home()): "~"}
+        self._debug_until_ms: int | None = None
         self.host_mode = "managed"
+
+    def set_debug(self, enabled: bool, expires_at_ms: int | None = None) -> None:
+        if not enabled:
+            self._debug_until_ms = None
+        elif type(expires_at_ms) is int and expires_at_ms > 0:
+            self._debug_until_ms = expires_at_ms
+        else:
+            self._debug_until_ms = time_ns() // 1_000_000 + DEBUG_DURATION_MS
+
+    @property
+    def debug_enabled(self) -> bool:
+        if self._debug_until_ms is None:
+            return False
+        if self._debug_until_ms <= time_ns() // 1_000_000:
+            self._debug_until_ms = None
+            return False
+        return True
 
     def protect(self, *, credential: str = "", data_dir: Path | None = None) -> None:
         if credential:
@@ -91,6 +111,8 @@ class AdapterLogBuffer:
     def _emit(self, level, module, msg, req, scope, meta, *, core_prefix=False):
         allowed = _FIELDS.get((level, module, msg))
         if allowed is None:
+            return None
+        if level == "debug" and not self.debug_enabled:
             return None
         clean = {}
         for key, value in meta.items():

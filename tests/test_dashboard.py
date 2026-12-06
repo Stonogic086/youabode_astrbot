@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import unittest
-from time import time
+from time import time, time_ns
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -104,7 +104,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.dashboard.logs.record("configuration", reason="invalid_configuration")
         data = (await self.dashboard.adapter_logs()).data
         self.assertEqual((data["adapterName"], data["adapterVersion"], data["hostMode"]),
-                         ("youabode_astrbot", "0.1.2", "managed"))
+                         ("youabode_astrbot", "0.1.3", "managed"))
         self.assertEqual(data["entries"][0]["msg"], "筑由插件配置或环境异常")
         self.request.query = {"session": self.session, "adapterOnly": "1"}
         result = await self.dashboard.events()
@@ -129,6 +129,46 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.console("GET", "logs/export-data")).data["httpStatus"], 502)
         entry, = self.dashboard.logs.snapshot()
         self.assertEqual(entry["meta"], {"route": "/api/house/logs/export-data", "status": 502})
+
+    async def test_put_logs_debug_syncs_adapter_debug_state(self):
+        enabled = {"enabled": True, "expiresAt": time_ns() // 1_000_000 + 60_000}
+        disabled = {"enabled": False, "expiresAt": None}
+        self.upstream.side_effect = [httpx.Response(200, json=body) for body in (enabled, disabled)]
+
+        self.assertFalse(self.dashboard.logs.debug_enabled)
+        result = await self.console("PUT", "logs/debug", {"enabled": True})
+        self.assertEqual(result.data, {"httpStatus": 200, "body": enabled})
+        self.assertTrue(self.dashboard.logs.debug_enabled)
+        result = await self.console("PUT", "logs/debug", {"enabled": False})
+        self.assertEqual(result.data, {"httpStatus": 200, "body": disabled})
+        self.assertFalse(self.dashboard.logs.debug_enabled)
+
+    async def test_get_logs_syncs_adapter_debug_state(self):
+        body = {"entries": [], "debug": {"enabled": True, "expiresAt": time_ns() // 1_000_000 + 60_000}}
+        self.upstream.return_value = httpx.Response(200, json=body)
+
+        self.assertFalse(self.dashboard.logs.debug_enabled)
+        result = await self.console("GET", "logs")
+        self.assertEqual(result.data, {"httpStatus": 200, "body": body})
+        self.assertTrue(self.dashboard.logs.debug_enabled)
+
+    async def test_relay_forwards_frames_and_disables_debug_on_console_expiration(self):
+        malformed = b"event: log\ndata: {\n\n"
+        numeric_flag = b'event: log\ndata: {"module":"console","meta":{"enabled":0}}\n\n'
+        expired = b'event: log\ndata: {"module":"console","meta":{"enabled":false,"reason":"expired"}}\n\n'
+        enabled = b'event: log\ndata: {"module":"console","meta":{"enabled":true}}\n\n'
+        self.upstream.return_value = httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, content=malformed + numeric_flag + expired + enabled,
+        )
+        self.dashboard.logs.set_debug(True)
+        self.request.query = {"session": self.session}
+        result = await self.dashboard.events()
+        try:
+            for frame, debug_enabled in ((malformed, True), (numeric_flag, True), (expired, False), (enabled, False)):
+                self.assertEqual(await asyncio.wait_for(anext(result.stream), timeout=1), frame)
+                self.assertIs(self.dashboard.logs.debug_enabled, debug_enabled)
+        finally:
+            await result.stream.aclose()
 
     async def test_proxies_settings_read_and_write_to_the_same_endpoint(self):
         settings = {"commands": {"status": "/看看", "wake": "/叫醒"}}
