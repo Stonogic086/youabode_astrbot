@@ -280,7 +280,7 @@ class PluginSetup:
         )
         self.meta = {
             "apiMajor": 1, "ready": True, "published": True,
-            "features": {"cmd": True, "move": True}, "commands": [{"name": "/状态"}],
+            "features": {"cmd": True, "move": True}, "commands": [{"name": "/状态", "kind": "status"}],
             "toolSchema": {
                 "name": MOVE_TOOL_NAME, "description": "移动",
                 "parameters": {"$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -15,9 +15,9 @@ PREFIX = "/astrbot_plugin_youabode/house"
 # Sidecar 允许 1 MiB 请求体，Bridge 外层需要容纳路径与页面会话标识。
 BODY_LIMIT = 1024 * 1024 + 1024
 CONSOLE_ROUTES = {
-    "GET": frozenset({"bootstrap", "state", "draft", "templates", "export/l3", "logs", "logs/export-data"}),
+    "GET": frozenset({"bootstrap", "state", "draft", "templates", "export/l3", "logs", "logs/export-data", "settings"}),
     "POST": frozenset({"auth/verify", "draft/preview-publish", "publish"}),
-    "PUT": frozenset({"draft", "schedule", "baked-prompts", "agent-profile", "logs/debug"}),
+    "PUT": frozenset({"draft", "schedule", "baked-prompts", "agent-profile", "logs/debug", "settings"}),
     "DELETE": frozenset({"draft"}),
 }
 

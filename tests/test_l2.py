@@ -377,6 +377,46 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
         self.assertEqual(await self.dispatch(self.event("/状态")), [("plain", "正在睡觉")])
         self.client.hold_l2_message.assert_not_awaited()
 
+    async def test_renamed_commands_take_effect_on_the_first_message_and_reset(self):
+        self.client.force_l2_wake.return_value = {"triggered": False, "replyText": "无需唤醒"}
+        self.client.post_ingress.return_value = {"decision": "reply", "replyText": "正在睡觉"}
+        old = self.client.get_meta.return_value
+        self.client.get_meta.return_value = {
+            **old, "commands": [{"name": "/看看", "kind": "status"}, {"name": "/叫醒", "kind": "force_wake"}],
+        }
+
+        wake = self.event("/叫醒")
+        self.assertEqual(await self.dispatch(wake), [("plain", "无需唤醒")])
+        self.assertTrue(wake.stopped)
+        self.client.force_l2_wake.assert_awaited_once()
+        status = self.event("/看看")
+        self.assertEqual(await self.dispatch(status), [("plain", "正在睡觉")])
+        self.assertTrue(status.stopped)
+        self.assertEqual(self.client.post_ingress.await_args.kwargs["text"], "/看看")
+        self.assertEqual(self.requests, [])
+        for name in ("/状态", "/强制唤醒"):
+            event = self.event(name)
+            self.assertEqual([result async for result in self.plugin.intercept_status(event)], [])
+            self.assertFalse(event.stopped)
+
+        self.client.get_meta.return_value = {
+            **old, "commands": [{"name": "/状态", "kind": "status"}, {"name": "/强制唤醒", "kind": "force_wake"}],
+        }
+        self.assertEqual(await self.dispatch(self.event("/状态")), [("plain", "正在睡觉")])
+        wake_after_reset = self.event("/强制唤醒")
+        wake_after_reset.message_obj.message_id = "wake-after-reset"
+        self.assertEqual(await self.dispatch(wake_after_reset), [("plain", "无需唤醒")])
+        self.assertEqual(self.client.force_l2_wake.await_count, 2)
+
+    async def test_offline_metadata_uses_default_names_and_drops_stale_aliases(self):
+        self.assertEqual(self.main._advertised_commands(None), {"status": "/状态", "force_wake": "/强制唤醒"})
+        self.client.get_meta.return_value = None
+        self.client.post_ingress.return_value = None
+        self.assertEqual([result async for result in self.plugin.intercept_status(self.event("/状态"))], [])
+        self.assertEqual(self.client.post_ingress.await_args.kwargs["text"], "/状态")
+        self.assertEqual([result async for result in self.plugin.intercept_status(self.event("/看看"))], [])
+        self.client.post_ingress.assert_awaited_once()
+
     async def test_legacy_sidecar_keeps_existing_route(self):
         self.client.get_meta.return_value = {"apiMajor": 1, "ready": True, "published": True, "features": {}}
         await self.plugin._ensure_meta(force=True)

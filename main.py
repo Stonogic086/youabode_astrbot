@@ -34,7 +34,7 @@ from .managed_sidecar import VERSION as MANAGED_VERSION, ManagedSidecar, Managed
 from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
-FORCE_WAKE = "/强制唤醒"
+DEFAULT_COMMANDS = {"status": "/状态", "force_wake": "/强制唤醒"}
 HOLD_FAILED = "筑由：免打扰拦截信息时，暂存至账本失败，请稍后重试"
 WAKE_UNAVAILABLE = "筑由：强制唤醒暂不可用，请稍后重试"
 AUTHORIZED_EVENT = "youabode_host_admitted"
@@ -47,6 +47,29 @@ DEFAULT_EXTERNAL_URL = "http://127.0.0.1:18790"
 
 def _bounded_int(value: object, default: int, maximum: int) -> int:
     return min(maximum, max(0, value)) if type(value) is int else default
+
+
+def _command_name(value) -> bool:
+    return (isinstance(value, str) and value != "/new"
+            and 2 <= len(value.encode("utf-16-le", errors="surrogatepass")) // 2 <= 16
+            and re.fullmatch(r"/[^\s\ufeff]+", value) is not None)
+
+
+def _advertised_commands(meta: dict | None) -> dict[str, str]:
+    if meta is None:
+        return DEFAULT_COMMANDS.copy()
+    commands = {}
+    advertised = meta.get("commands")
+    for item in advertised if isinstance(advertised, list) else ():
+        if isinstance(item, dict):
+            kind, name = item.get("kind"), item.get("name")
+            if isinstance(kind, str) and kind in DEFAULT_COMMANDS and _command_name(name):
+                commands.setdefault(kind, name)
+    # 早期 v1 已支持 L2 唤醒，但 commands 只公布状态命令。
+    features = meta.get("features")
+    if isinstance(features, dict) and features.get("l2") is True:
+        commands.setdefault("force_wake", DEFAULT_COMMANDS["force_wake"])
+    return commands
 
 
 class PositionMoveTool(FunctionTool[AstrAgentContext]):
@@ -259,7 +282,6 @@ class YouAbodePlugin(Star):
                 turn.done.set()
                 event.stop_event()
             return
-        commands = (self._meta or {}).get("commands", [{"name": "/状态"}])
         components = event.get_messages()
         private = event.is_private_chat()
         shape, addressed, text = classify_message(
@@ -270,12 +292,19 @@ class YouAbodePlugin(Star):
             is_at_or_wake=event.is_at_or_wake_command,
         )
         command = literal_command(components, is_private=private)
-        if command == "/new" and addressed and event.get_extra("provider_request") is None:
-            origin = await self._l2_origin(event, client)
-            if origin is not None:
-                await self._observe_new_chat(event, client, origin)
+        if command == "/new":
+            if addressed and event.get_extra("provider_request") is None:
+                origin = await self._l2_origin(event, client)
+                if origin is not None:
+                    await self._observe_new_chat(event, client, origin)
             return
-        if command == FORCE_WAKE:
+        if not _command_name(command) and not _command_name(text):
+            return
+        # 独立 WebUI 也能保存命令，收到形如命令的消息时读取最新契约。
+        commands = _advertised_commands(await self._ensure_meta(force=True))
+        if client is not self.client:
+            return
+        if command == commands.get("force_wake"):
             origin = await self._l2_origin(event, client)
             if origin is not None:
                 allowed = addressed and (private or shape == "addressedPlain" and has_single_mention(components))
@@ -298,7 +327,7 @@ class YouAbodePlugin(Star):
                 return
         if shape == "other":
             return
-        if not any(command.get("name") == text for command in commands):
+        if text != commands.get("status"):
             return
 
         response = await client.post_ingress(

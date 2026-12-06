@@ -127,6 +127,16 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         entry, = self.dashboard.logs.snapshot()
         self.assertEqual(entry["meta"], {"route": "/api/house/logs/export-data", "status": 502})
 
+    async def test_proxies_settings_read_and_write_to_the_same_endpoint(self):
+        settings = {"commands": {"status": "/看看", "wake": "/叫醒"}}
+        self.upstream.side_effect = [httpx.Response(200, json=settings), httpx.Response(200, json=settings)]
+        self.assertEqual((await self.console("GET", "settings")).data, {"httpStatus": 200, "body": settings})
+        self.assertEqual((await self.console("PUT", "settings", settings)).data, {"httpStatus": 200, "body": settings})
+        read, write = (call.args[0] for call in self.upstream.call_args_list)
+        self.assertEqual(read.url.path, "/api/house/settings")
+        self.assertEqual(write.url.path, "/api/house/settings")
+        self.assertEqual(json.loads(write.content), settings)
+
     async def test_adapter_events_do_not_split_core_frames(self):
         partial_sent = asyncio.Event()
         release = asyncio.Event()
