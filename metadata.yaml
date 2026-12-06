@@ -6,8 +6,6 @@ author: Stonogic086
 repo: https://github.com/Stonogic086/youabode_astrbot
 category: ai_context
 astrbot_version: ">=4.26.1"
-support_platforms:
-  - qq_official
 # AstrBot 4.26–4.28 扫描 pages，新版仍兼容该目录和元数据键。
 pages:
   - name: house
