@@ -3,10 +3,11 @@ display_name: 筑由
 desc: 自由编辑图纸、房屋环境感知、拟真作息活动 · 自由创造和较高拟真的房屋插件
 version: 0.1.0
 author: Stonogic086
-astrbot_version: ">=4.29.1"
+astrbot_version: ">=4.26.1"
 support_platforms:
   - qq_official
-views:
+# AstrBot 4.26–4.28 扫描 pages，新版仍兼容该目录和元数据键。
+pages:
   - name: house
     target: plugin_page
     title: 筑由房屋
