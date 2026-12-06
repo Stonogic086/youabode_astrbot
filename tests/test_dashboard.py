@@ -104,7 +104,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.dashboard.logs.record("configuration", reason="invalid_configuration")
         data = (await self.dashboard.adapter_logs()).data
         self.assertEqual((data["adapterName"], data["adapterVersion"], data["hostMode"]),
-                         ("youabode_astrbot", "0.1.0", "managed"))
+                         ("youabode_astrbot", "0.1.1", "managed"))
         self.assertEqual(data["entries"][0]["msg"], "筑由插件配置或环境异常")
         self.request.query = {"session": self.session, "adapterOnly": "1"}
         result = await self.dashboard.events()
@@ -188,7 +188,7 @@ globalThis.window = { AstrBotPluginView: {
   async apiGet(route) {
     if (route === 'house/bundle') throw new Error('offline')
     assert.equal(route, 'house/adapter-logs')
-    return { adapterName: 'youabode_astrbot', adapterVersion: '0.1.0',
+    return { adapterName: 'youabode_astrbot', adapterVersion: '0.1.1',
       hostMode: 'managed', entries: [{ ts: 0, level: 'warn', source: 'adapter',
         module: 'dashboard', msg: '控制台桥接请求失败' }] }
   },

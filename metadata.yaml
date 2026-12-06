@@ -1,7 +1,7 @@
 name: youabode_astrbot
 display_name: 筑由
 desc: 可自由编辑房屋图纸＋拟真作息活动的房屋插件，让 Ta “活”在你亲手建的房子里。
-version: 0.1.0
+version: 0.1.1
 author: Stonogic086
 repo: https://github.com/Stonogic086/youabode_astrbot
 category: ai_context
