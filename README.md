@@ -4,7 +4,7 @@
 
 <img src="./assets/readme/icon.png" alt="筑由 · youabode 图标" width="128" />
 
-**——让 Ta 「住」进你筑造的家**
+**——让 Ta 「住」进你亲手筑造的家**
 
 *由你自由筑造，由 Ta 自由居住 · `youabode` 取自 `you` + `abode`，意为由你筑造的居所。*
 
