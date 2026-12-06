@@ -4,6 +4,7 @@ desc: 可自由编辑房屋图纸＋拟真作息活动的房屋插件，让 Ta �
 version: 0.1.0
 author: Stonogic086
 repo: https://github.com/Stonogic086/youabode_astrbot
+category: ai_context
 astrbot_version: ">=4.26.1"
 support_platforms:
   - qq_official
