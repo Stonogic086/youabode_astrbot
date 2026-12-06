@@ -222,14 +222,80 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(runtime.ManagedSidecarError) as raised:
                     await runtime._runtime(self.directory, now=START_TIME)
                 self.assertEqual(str(raised.exception), INSTALL_ERROR)
+                self.assertEqual(raised.exception.reason, "download_failed")
                 self.assertEqual(list(self.cache.iterdir()), [])
 
     async def test_missing_node_does_not_download_runtime(self):
         with patch.object(runtime.shutil, "which", return_value=None), \
+                patch.object(runtime, "NODE_FALLBACK_PATHS", ()), \
                 patch.object(runtime, "_runtime", AsyncMock()) as package:
             with self.assertRaisesRegex(runtime.ManagedSidecarError, "缺少 Node.js"):
-                await runtime.ManagedSidecar().start(self.directory)
+                await runtime.ManagedSidecar(self.logs).start(self.directory)
             package.assert_not_awaited()
+        log, = self.logs.snapshot()
+        self.assertEqual((log["msg"], log["meta"]), (
+            "内置 Sidecar 启动失败", {"step": "node", "reason": "node_not_found"},
+        ))
+
+    async def test_node_uses_standard_fallback_when_missing_from_path(self):
+        fallback = "/usr/local/bin/node"
+        process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"v24.15.0\n", None)))
+        with (
+            patch.object(runtime.shutil, "which", return_value=None),
+            patch.object(runtime, "NODE_FALLBACK_PATHS", (fallback,)),
+            patch.object(runtime.os.path, "isfile", return_value=True),
+            patch.object(runtime.os, "access", return_value=True) as access,
+            patch.object(asyncio, "create_subprocess_exec", return_value=process) as spawn,
+        ):
+            self.assertEqual(await runtime._node_executable(), (fallback, "v24.15.0"))
+        access.assert_called_once_with(fallback, runtime.os.X_OK)
+        spawn.assert_awaited_once_with(
+            fallback, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def test_node_skips_unsupported_path_version_for_supported_fallback(self):
+        executable = "/usr/bin/node"
+        fallback = "/usr/local/bin/node"
+        alias = "/opt/homebrew/bin/node"
+        old = Mock(returncode=0, communicate=AsyncMock(return_value=(b"v18.20.0\n", None)))
+        supported = Mock(returncode=0, communicate=AsyncMock(return_value=(b"v24.15.0\n", None)))
+        with (
+            patch.object(runtime.shutil, "which", return_value=executable),
+            patch.object(runtime, "NODE_FALLBACK_PATHS", (alias, fallback, executable)),
+            patch.object(runtime.os.path, "isfile", return_value=True),
+            patch.object(runtime.os, "access", return_value=True),
+            patch.object(runtime.os.path, "realpath", side_effect=lambda path: executable if path == alias else path),
+            patch.object(asyncio, "create_subprocess_exec", side_effect=[old, supported]) as spawn,
+        ):
+            self.assertEqual(await runtime._node_executable(), (fallback, "v24.15.0"))
+        self.assertEqual([probe.args for probe in spawn.await_args_list], [
+            (executable, "--version"), (fallback, "--version"),
+        ])
+
+    async def test_unsupported_node_does_not_download_runtime(self):
+        executable = "/usr/bin/node"
+        fallback = "/usr/local/bin/node"
+        process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"v20.11.0\n", None)))
+        with (
+            patch.object(runtime.shutil, "which", return_value=executable),
+            patch.object(runtime, "NODE_FALLBACK_PATHS", (fallback,)),
+            patch.object(runtime.os.path, "isfile", return_value=True),
+            patch.object(runtime.os, "access", return_value=True),
+            patch.object(runtime.os.path, "realpath", side_effect=lambda path: path),
+            patch.object(asyncio, "create_subprocess_exec", return_value=process) as spawn,
+            patch.object(runtime, "_runtime", AsyncMock()) as package,
+        ):
+            with self.assertRaisesRegex(runtime.ManagedSidecarError, "版本不受支持") as raised:
+                await runtime._node_executable()
+            self.assertEqual(raised.exception.reason, "node_version_unsupported")
+            with self.assertRaisesRegex(runtime.ManagedSidecarError, "版本不受支持"):
+                await runtime.ManagedSidecar(self.logs).start(self.directory)
+            package.assert_not_awaited()
+        self.assertEqual(spawn.await_count, 4)
+        log, = self.logs.snapshot()
+        self.assertEqual((log["msg"], log["meta"]), (
+            "内置 Sidecar 启动失败", {"step": "node", "reason": "node_version_unsupported"},
+        ))
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 执行托管入口")
     async def test_stderr_is_drained_before_readiness_and_forwarded_safely(self):

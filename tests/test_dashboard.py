@@ -104,7 +104,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.dashboard.logs.record("configuration", reason="invalid_configuration")
         data = (await self.dashboard.adapter_logs()).data
         self.assertEqual((data["adapterName"], data["adapterVersion"], data["hostMode"]),
-                         ("youabode_astrbot", "0.1.1", "managed"))
+                         ("youabode_astrbot", "0.1.2", "managed"))
         self.assertEqual(data["entries"][0]["msg"], "筑由插件配置或环境异常")
         self.request.query = {"session": self.session, "adapterOnly": "1"}
         result = await self.dashboard.events()

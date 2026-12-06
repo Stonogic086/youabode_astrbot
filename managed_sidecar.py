@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from contextlib import suppress
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ RELEASES_URL = f"https://api.github.com/repos/{UPSTREAM}/releases?per_page=20"
 UPDATE_CHECK_INTERVAL_SECONDS = 12 * 3600
 PROBE_TIMEOUT_SECONDS = 5
 DOWNLOAD_TIMEOUT_SECONDS = 25
+NODE_FALLBACK_PATHS = ("/usr/local/bin/node", "/opt/homebrew/bin/node", "/usr/bin/node") if os.name != "nt" else ()
 MAX_BYTES = 4 * 1024 * 1024
 UPSTREAM_FILES = (
     "index.mjs", "shared.mjs", "package.json", "LICENSE", "THIRD_PARTY_LICENSES.txt",
@@ -36,7 +38,9 @@ _ASSET_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class ManagedSidecarError(RuntimeError):
-    pass
+    def __init__(self, *args, reason: str | None = None):
+        super().__init__(*args)
+        self.reason = reason
 
 
 def _stable_version(version: str) -> tuple[int, int, int] | None:
@@ -208,7 +212,8 @@ async def _runtime(data_dir: Path, logs: AdapterLogBuffer | None = None, now: in
             pass
         if cached is None:
             raise ManagedSidecarError(
-                f"无法下载或校验筑由上游（兼容版本 {VERSION_RANGE}），请检查网络后重载插件"
+                f"无法下载或校验筑由上游（兼容版本 {VERSION_RANGE}），请检查网络后重载插件",
+                reason="download_failed",
             ) from exc
         package = cached[1]
         if logs is not None:
@@ -237,30 +242,53 @@ def _token(data_dir: Path) -> str:
                 pass
     token = path.read_text(encoding="ascii")
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
-        raise ManagedSidecarError("筑由本地凭证无法读取，请检查插件数据目录")
+        raise ManagedSidecarError("筑由本地凭证无法读取，请检查插件数据目录", reason="invalid_credentials")
     return token
 
 
 async def _node_executable() -> tuple[str, str]:
     executable = shutil.which("node")
-    if not executable:
-        raise ManagedSidecarError("缺少 Node.js。请使用 AstrBot 官方 Docker 或安装 Node.js 22.19 / 24 以上版本")
-    process = await asyncio.create_subprocess_exec(
-        executable, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    paths = [executable] if executable else []
+    paths.extend(path for path in NODE_FALLBACK_PATHS if os.path.isfile(path) and os.access(path, os.X_OK))
+    candidates = {}
+    for path in paths:
+        try:
+            real_path = os.path.realpath(path)
+        except OSError:
+            real_path = path
+        candidates.setdefault(real_path, path)
+
+    if not candidates:
+        raise ManagedSidecarError(
+            "缺少 Node.js。请使用 AstrBot 官方 Docker 或安装 Node.js 22.19 / 24 以上版本",
+            reason="node_not_found",
+        )
+
+    for executable in candidates.values():
+        try:
+            process = await asyncio.create_subprocess_exec(
+                executable, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(), timeout=PROBE_TIMEOUT_SECONDS)
+            except (TimeoutError, asyncio.CancelledError):
+                if process.returncode is None:
+                    with suppress(OSError):
+                        process.kill()
+                with suppress(OSError):
+                    await process.wait()
+                raise
+        except (OSError, TimeoutError):
+            continue
+        match = re.fullmatch(rb"v(\d+)\.(\d+)\.\d+\s*", output)
+        if process.returncode == 0 and match:
+            major, minor = map(int, match.groups())
+            if major >= 24 or major == 22 and minor >= 19:
+                return executable, output.decode("ascii").strip()
+    raise ManagedSidecarError(
+        "当前 Node.js 版本不受支持，请使用 Node.js 22.19 / 24 以上版本",
+        reason="node_version_unsupported",
     )
-    try:
-        output, _ = await asyncio.wait_for(process.communicate(), timeout=5)
-    except (TimeoutError, asyncio.CancelledError):
-        if process.returncode is None:
-            process.kill()
-        await process.wait()
-        raise
-    match = re.fullmatch(rb"v(\d+)\.(\d+)\.\d+\s*", output)
-    if process.returncode == 0 and match:
-        major, minor = map(int, match.groups())
-        if major >= 24 or major == 22 and minor >= 19:
-            return executable, output.decode("ascii").strip()
-    raise ManagedSidecarError("当前 Node.js 版本不受支持，请使用 Node.js 22.19 / 24 以上版本")
 
 
 class ManagedSidecar:
@@ -301,7 +329,8 @@ class ManagedSidecar:
             return url, token
         except (OSError, TimeoutError, ValueError, ManagedSidecarError) as exc:
             await self.close()
-            self.logs.record("startup_failed", step=step, reason=error_type(exc), stderr=" | ".join(self._stderr) or None)
+            reason = exc.reason if isinstance(exc, ManagedSidecarError) and exc.reason else error_type(exc)
+            self.logs.record("startup_failed", step=step, reason=reason, stderr=" | ".join(self._stderr) or None)
             if isinstance(exc, ManagedSidecarError):
                 raise
             raise ManagedSidecarError("筑由本地运行时启动失败，请检查插件数据目录后重载") from exc
