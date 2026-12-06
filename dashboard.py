@@ -11,7 +11,7 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 from .log_buffer import AdapterLogBuffer
 
 
-PREFIX = "/astrbot_plugin_youabode/house"
+PREFIX = "/youabode_astrbot/house"
 # Sidecar 允许 1 MiB 请求体，Bridge 外层需要容纳路径与页面会话标识。
 BODY_LIMIT = 1024 * 1024 + 1024
 CONSOLE_ROUTES = {

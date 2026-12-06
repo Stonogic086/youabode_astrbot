@@ -2,7 +2,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -94,6 +94,21 @@ class L2PluginTests(base.PluginSetup, IsolatedAsyncioTestCase):
             new_conversation=AsyncMock(return_value="fixture-conversation"),
         )
         self.requests = []
+
+    async def test_background_release_uses_the_adapter_id_for_session_and_plugin_set(self):
+        origin = "qq:FriendMessage:31"
+        self.plugin._routes.routes["opaque-mailbox"] = {"route": {"origin": origin}, "conversation": "other"}
+        current_conversation = self.plugin.context.conversation_manager.get_curr_conversation_id
+        with patch.object(self.main.SessionPluginManager, "is_plugin_enabled_for_session", AsyncMock(return_value=True)) as enabled:
+            self.plugin.context.get_config.return_value = {"plugin_set": ["other_plugin"]}
+            ready = {"scope": "opaque-mailbox", "epoch": 2}
+            await self.plugin._release_mailbox(self.client, ready)
+            enabled.assert_awaited_once_with(origin, "youabode_astrbot")
+            current_conversation.assert_not_awaited()
+
+            self.plugin.context.get_config.return_value = {"plugin_set": ["youabode_astrbot"]}
+            await self.plugin._release_mailbox(self.client, ready)
+            current_conversation.assert_awaited_once_with(origin)
 
     async def dispatch(self, event):
         replies = []

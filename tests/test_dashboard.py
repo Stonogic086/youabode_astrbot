@@ -24,7 +24,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         web.error_response = lambda message, *, status_code: SimpleNamespace(code=status_code, data=message)
         web.stream_response = lambda stream, *, headers: SimpleNamespace(stream=stream, headers=headers)
         with patch.dict(sys.modules, {"astrbot.api.web": web}):
-            self.module = importlib.import_module("astrbot_plugin_youabode.dashboard")
+            self.module = importlib.import_module("youabode_astrbot.dashboard")
         self.context = SimpleNamespace(register_web_api=Mock())
         self.dashboard = self.module.HouseDashboard(self.context, httpx.URL("http://sidecar.invalid/"))
         await self.dashboard._http.aclose()
@@ -44,7 +44,10 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         return await self.dashboard.console_request()
 
     async def test_dashboard_routes_reject_openapi_keys_and_other_sidecar_paths(self):
-        self.assertEqual(self.context.register_web_api.call_count, 4)
+        self.assertEqual([call.args[0] for call in self.context.register_web_api.call_args_list], [
+            "/youabode_astrbot/house/bundle", "/youabode_astrbot/house/request",
+            "/youabode_astrbot/house/events", "/youabode_astrbot/house/adapter-logs",
+        ])
         for username in (None, "api_key:fixture"):
             self.request.username = username
             self.assertEqual((await self.console("GET", "bootstrap")).code, 403)
@@ -101,7 +104,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.dashboard.logs.record("configuration", reason="invalid_configuration")
         data = (await self.dashboard.adapter_logs()).data
         self.assertEqual((data["adapterName"], data["adapterVersion"], data["hostMode"]),
-                         ("astrbot_plugin_youabode", "0.1.0", "managed"))
+                         ("youabode_astrbot", "0.1.0", "managed"))
         self.assertEqual(data["entries"][0]["msg"], "筑由插件配置或环境异常")
         self.request.query = {"session": self.session, "adapterOnly": "1"}
         result = await self.dashboard.events()
@@ -185,7 +188,7 @@ globalThis.window = { AstrBotPluginView: {
   async apiGet(route) {
     if (route === 'house/bundle') throw new Error('offline')
     assert.equal(route, 'house/adapter-logs')
-    return { adapterName: 'astrbot_plugin_youabode', adapterVersion: '0.1.0',
+    return { adapterName: 'youabode_astrbot', adapterVersion: '0.1.0',
       hostMode: 'managed', entries: [{ ts: 0, level: 'warn', source: 'adapter',
         module: 'dashboard', msg: '控制台桥接请求失败' }] }
   },

@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from astrbot_plugin_youabode.client import YouAbodeClient
-from astrbot_plugin_youabode.ingress import MOVE_TOOL_NAME
+from _package import load_test_package
+
+load_test_package()
+from youabode_astrbot.client import YouAbodeClient
+from youabode_astrbot.ingress import MOVE_TOOL_NAME
 
 
 class ClientSetup:
@@ -268,7 +270,7 @@ def _load_plugin():
         stubs[name] = ModuleType(name)
         stubs[name].__dict__.update(attrs)
     with patch.dict(sys.modules, stubs):
-        return importlib.import_module("astrbot_plugin_youabode.main")
+        return importlib.import_module("youabode_astrbot.main")
 
 
 class PluginSetup:
@@ -312,15 +314,29 @@ class PluginTests(PluginSetup, unittest.IsolatedAsyncioTestCase):
     async def test_new_install_starts_managed_sidecar_and_stops_it_on_unload(self):
         await self.plugin.terminate()
         self.plugin.config = {"base_url": "", "api_token": ""}
-        managed = Mock(start=AsyncMock(return_value=("http://127.0.0.1:40123", "fixture-credential")), close=AsyncMock())
+        self.meta["version"] = "0.2.0"
+        managed = Mock(version="0.2.2", close=AsyncMock(),
+                       start=AsyncMock(return_value=("http://127.0.0.1:40123", "fixture-credential")))
         with patch.object(self.main, "ManagedSidecar", return_value=managed), patch.object(
             self.main.StarTools, "get_data_dir", return_value="fixture-directory", create=True,
-        ), patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
+        ) as data_dir, patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
             await self.plugin.initialize()
+        data_dir.assert_called_once_with("youabode_astrbot")
         managed.start.assert_awaited_once_with("fixture-directory")
         client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500, logs=self.plugin.logs)
+        self.assertEqual(self.plugin.logs.snapshot()[-1]["meta"]["version"], "0.2.2")
         await self.plugin.terminate()
         managed.close.assert_awaited_once()
+
+    async def test_connection_reports_metadata_when_managed_version_is_unavailable_or_external(self):
+        self.meta["version"] = "0.2.1"
+        for mode, managed_version in (("managed", None), ("managed", "0.02.2"), ("external", "0.2.2")):
+            with self.subTest(mode=mode, managed_version=managed_version):
+                self.plugin.logs.host_mode = mode
+                self.plugin._meta = None
+                self.plugin._managed_sidecar = Mock(version=managed_version, close=AsyncMock())
+                await self.plugin._ensure_meta(force=True)
+                self.assertEqual(self.plugin.logs.snapshot()[-1]["meta"]["version"], "0.2.1")
 
     async def test_status_yields_before_stopping_event(self):
         self.client.post_ingress.return_value = {"decision": "reply", "replyText": "正在客厅阅读"}

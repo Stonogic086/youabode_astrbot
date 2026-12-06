@@ -1,8 +1,9 @@
-name: astrbot_plugin_youabode
+name: youabode_astrbot
 display_name: 筑由
-desc: 自由编辑图纸、房屋环境感知、拟真作息活动 · 自由创造和较高拟真的房屋插件
+desc: 可自由编辑房屋图纸＋拟真作息活动的房屋插件，让 Ta “活”在你亲手建的房子里。
 version: 0.1.0
 author: Stonogic086
+repo: https://github.com/Stonogic086/youabode_astrbot
 astrbot_version: ">=4.26.1"
 support_platforms:
   - qq_official

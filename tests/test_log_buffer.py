@@ -4,8 +4,10 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
-from test_plugin import YouAbodeClient  # 初始化插件包导入路径。
-from astrbot_plugin_youabode.log_buffer import AdapterLogBuffer
+from _package import load_test_package
+
+load_test_package()
+from youabode_astrbot.log_buffer import AdapterLogBuffer
 
 
 class LogBufferTests(unittest.IsolatedAsyncioTestCase):

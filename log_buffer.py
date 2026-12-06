@@ -9,7 +9,9 @@ _EVENTS = {
     "connected": ("info", "lifecycle", "筑由插件已连接 Sidecar", ("mode", "features", "version")),
     "configuration": ("warn", "lifecycle", "筑由插件配置或环境异常", ("reason",)),
     "cleanup": ("error", "lifecycle", "筑由插件清理异常", ("step", "error")),
-    "started": ("info", "sidecar", "内置 Sidecar 已启动", ("nodeVersion", "port")),
+    "started": ("info", "sidecar", "内置 Sidecar 已启动", ("nodeVersion", "port", "version")),
+    "runtime_upgraded": ("info", "sidecar", "内置 Sidecar 已自动升级", ("fromVersion", "toVersion")),
+    "runtime_check_failed": ("warn", "sidecar", "内置 Sidecar 检查更新失败，已使用本地缓存", ("version", "reason")),
     "startup_failed": ("error", "sidecar", "内置 Sidecar 启动失败", ("step", "reason", "stderr")),
     "runtime_warning": ("warn", "sidecar", "内置 Sidecar 运行异常", ("exitCode", "summary")),
     "runtime_error": ("error", "sidecar", "内置 Sidecar 运行异常", ("exitCode", "summary")),
@@ -125,7 +127,7 @@ class AdapterLogBuffer:
 
     def dashboard_snapshot(self):
         return {
-            "adapterName": "astrbot_plugin_youabode",
+            "adapterName": "youabode_astrbot",
             "adapterVersion": _ADAPTER_VERSION.group(1) if _ADAPTER_VERSION else "",
             "hostMode": self.host_mode,
             "entries": self.snapshot(),

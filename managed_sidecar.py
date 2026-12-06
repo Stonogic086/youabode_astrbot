@@ -10,55 +10,105 @@ import secrets
 import shutil
 import tarfile
 from tempfile import TemporaryDirectory
+from time import time
+import zlib
 
 import httpx
 
 from .log_buffer import AdapterLogBuffer, error_type, safe_code
 
 
-VERSION = "0.1.1"
-RELEASE_TAG = f"v{VERSION}"
 UPSTREAM = "Stonogic086/youabode"
-ASSET = f"youabode-{VERSION}.tgz"
-RELEASE_URL = f"https://api.github.com/repos/{UPSTREAM}/releases/tags/{RELEASE_TAG}"
-ASSET_URL = f"https://github.com/{UPSTREAM}/releases/download/{RELEASE_TAG}/{ASSET}"
+MIN_VERSION = (0, 2, 0)
+MAX_EXCLUSIVE_VERSION = (0, 3, 0)
+VERSION_RANGE = ">=0.2.0, <0.3.0"
+RELEASES_URL = f"https://api.github.com/repos/{UPSTREAM}/releases?per_page=20"
+UPDATE_CHECK_INTERVAL_SECONDS = 12 * 3600
+PROBE_TIMEOUT_SECONDS = 5
+DOWNLOAD_TIMEOUT_SECONDS = 25
 MAX_BYTES = 4 * 1024 * 1024
 UPSTREAM_FILES = (
     "index.mjs", "shared.mjs", "package.json", "LICENSE", "THIRD_PARTY_LICENSES.txt",
     "house-web/index.html", "house-web/app.js",
 )
+STABLE_VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+_ASSET_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class ManagedSidecarError(RuntimeError):
     pass
 
 
-async def _download() -> bytes:
+def _stable_version(version: str) -> tuple[int, int, int] | None:
+    match = STABLE_VERSION_PATTERN.fullmatch(version)
+    if match is None:
+        return None
     try:
-        async with asyncio.timeout(25), httpx.AsyncClient(timeout=10, follow_redirects=True) as http:
-            release = (await http.get(RELEASE_URL)).raise_for_status().json()
-            if release.get("tag_name") != RELEASE_TAG:
-                raise ValueError("unexpected release tag")
-            asset = next(item for item in release["assets"] if item.get("name") == ASSET)
-            digest = asset.get("digest") or ""
-            size = asset.get("size")
-            if type(size) is not int or not 0 < size <= MAX_BYTES or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise ValueError("invalid release asset metadata")
-            body = bytearray()
-            async with http.stream("GET", ASSET_URL) as response:
-                response.raise_for_status()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > size:
-                        raise ValueError("upstream asset exceeds expected size")
-            if len(body) != size or "sha256:" + hashlib.sha256(body).hexdigest() != digest:
-                raise ValueError("upstream asset digest mismatch")
-            return bytes(body)
-    except (httpx.HTTPError, TimeoutError, AttributeError, KeyError, TypeError, ValueError, StopIteration) as exc:
-        raise ManagedSidecarError(f"无法下载或校验筑由上游 {RELEASE_TAG}，请检查网络后重载插件") from exc
+        major, minor, patch = map(int, match.groups())
+    except ValueError:
+        return None
+    return major, minor, patch
 
 
-def _unpack(data: bytes, target: Path) -> None:
+def parse_compatible_version(tag: str) -> tuple[tuple[int, int, int], str] | None:
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        return None
+    version = tag[1:]
+    parsed = _stable_version(version)
+    if parsed is not None and MIN_VERSION <= parsed < MAX_EXCLUSIVE_VERSION:
+        return parsed, version
+    return None
+
+
+def asset_url(version: str) -> str:
+    return f"https://github.com/{UPSTREAM}/releases/download/v{version}/youabode-{version}.tgz"
+
+
+async def _latest_release(http: httpx.AsyncClient) -> tuple[tuple[int, int, int], str, int, str]:
+    async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+        releases = (await http.get(RELEASES_URL, timeout=PROBE_TIMEOUT_SECONDS)).raise_for_status().json()
+    if not isinstance(releases, list):
+        raise ValueError
+
+    latest = None
+    for release in releases:
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            continue
+        candidate = parse_compatible_version(release.get("tag_name"))
+        assets = release.get("assets")
+        if candidate is None or not isinstance(assets, list):
+            continue
+        parsed, version = candidate
+        if latest is not None and parsed <= latest[0]:
+            continue
+        for asset in assets:
+            if not isinstance(asset, dict) or asset.get("name") != f"youabode-{version}.tgz":
+                continue
+            size, digest = asset.get("size"), asset.get("digest")
+            if (type(size) is int and 0 < size <= MAX_BYTES
+                    and isinstance(digest, str) and _ASSET_DIGEST.fullmatch(digest)):
+                latest = parsed, version, size, digest
+                break
+    if latest is None:
+        raise ValueError
+    return latest
+
+
+async def _download(http: httpx.AsyncClient, version: str, size: int, digest: str) -> bytes:
+    body = bytearray()
+    async with asyncio.timeout(DOWNLOAD_TIMEOUT_SECONDS):
+        async with http.stream("GET", asset_url(version), timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > size:
+                    raise ValueError("upstream asset exceeds expected size")
+                body.extend(chunk)
+    if len(body) != size or "sha256:" + hashlib.sha256(body).hexdigest() != digest:
+        raise ValueError("upstream asset digest mismatch")
+    return bytes(body)
+
+
+def _unpack(data: bytes, target: Path, version: str) -> None:
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for name in UPSTREAM_FILES:
             member = archive.getmember(f"package/{name}")
@@ -69,28 +119,109 @@ def _unpack(data: bytes, target: Path) -> None:
             with archive.extractfile(member) as source, path.open("wb") as destination:
                 shutil.copyfileobj(source, destination)
     manifest = json.loads((target / "package.json").read_bytes())
-    if (manifest.get("name"), manifest.get("version")) != ("youabode", VERSION):
+    if not isinstance(manifest, dict) or (manifest.get("name"), manifest.get("version")) != ("youabode", version):
         raise ValueError("invalid upstream package identity")
 
 
-async def _runtime(data_dir: Path) -> Path:
-    cache = data_dir / "runtime"
-    cache.mkdir(parents=True, exist_ok=True)
-    package = cache / VERSION
-    if not all((package / name).is_file() for name in UPSTREAM_FILES):
-        data = await _download()
+def _complete_package(package: Path) -> bool:
+    return not package.is_symlink() and package.is_dir() and all(
+        (package / name).is_file() for name in UPSTREAM_FILES
+    )
+
+
+def _cached_packages(cache: Path) -> list[tuple[tuple[int, int, int], Path]]:
+    packages = []
+    for package in cache.iterdir():
+        parsed = _stable_version(package.name)
+        if parsed is not None and _complete_package(package):
+            packages.append((parsed, package))
+    return packages
+
+
+def _latest_compatible_cache(packages: list[tuple[tuple[int, int, int], Path]]) -> tuple[tuple[int, int, int], Path] | None:
+    return max((item for item in packages if MIN_VERSION <= item[0] < MAX_EXCLUSIVE_VERSION), default=None)
+
+
+def _read_update_check(cache: Path) -> int | None:
+    try:
+        data = json.loads((cache / ".update-check.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return None
+    checked_at = data.get("checkedAt") if isinstance(data, dict) else None
+    return checked_at if type(checked_at) is int and checked_at > 0 else None
+
+
+def _write_update_check(cache: Path, checked_at: int) -> None:
+    with TemporaryDirectory(dir=cache) as temporary:
+        staged = Path(temporary) / ".update-check.json"
+        staged.write_text(json.dumps({"checkedAt": checked_at}), encoding="utf-8")
+        staged.replace(cache / staged.name)
+
+
+def _install(data: bytes, package: Path) -> None:
+    with TemporaryDirectory(dir=package.parent) as temporary:
+        staged = Path(temporary) / "package"
+        _unpack(data, staged, package.name)
+        if package.is_dir() and not package.is_symlink() and not _complete_package(package):
+            package.rename(Path(temporary) / "incomplete")
         try:
-            with TemporaryDirectory(dir=cache) as temporary:
-                staged = Path(temporary) / "package"
-                _unpack(data, staged)
-                try:
-                    staged.rename(package)
-                except OSError:
-                    if not all((package / name).is_file() for name in UPSTREAM_FILES):
-                        raise
-        except (OSError, tarfile.TarError, AttributeError, KeyError, ValueError) as exc:
-            raise ManagedSidecarError("筑由上游安装包无法解包或写入，请检查插件数据目录后重载") from exc
-    return package / "index.mjs"
+            staged.rename(package)
+        except OSError:
+            if not _complete_package(package):
+                raise
+
+
+async def _runtime(data_dir: Path, logs: AdapterLogBuffer | None = None, now: int | None = None) -> tuple[Path, str]:
+    cache = data_dir / "runtime"
+    current_now = int(time()) if now is None else int(now)
+    cached = None
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        cached = _latest_compatible_cache(_cached_packages(cache))
+        if cached is not None:
+            checked_at = _read_update_check(cache)
+            if checked_at is not None and 0 <= current_now - checked_at < UPDATE_CHECK_INTERVAL_SECONDS:
+                package = cached[1]
+                return package / "index.mjs", package.name
+
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            latest, version, size, digest = await _latest_release(http)
+            cached = _latest_compatible_cache(_cached_packages(cache))
+            if cached is not None and latest <= cached[0]:
+                _write_update_check(cache, current_now)
+                package = cached[1]
+                return package / "index.mjs", package.name
+            data = await _download(http, version, size, digest)
+
+        packages = _cached_packages(cache)
+        cached = _latest_compatible_cache(packages)
+        if cached is not None and latest <= cached[0]:
+            package = cached[1]
+        else:
+            package = cache / version
+            _install(data, package)
+        _write_update_check(cache, current_now)
+    except (httpx.HTTPError, OSError, EOFError, tarfile.TarError, zlib.error, KeyError, ValueError, RecursionError) as exc:
+        try:
+            cached = _latest_compatible_cache(_cached_packages(cache))
+        except OSError:
+            pass
+        if cached is None:
+            raise ManagedSidecarError(
+                f"无法下载或校验筑由上游（兼容版本 {VERSION_RANGE}），请检查网络后重载插件"
+            ) from exc
+        package = cached[1]
+        if logs is not None:
+            logs.record("runtime_check_failed", version=package.name, reason=error_type(exc))
+        return package / "index.mjs", package.name
+
+    if cached is not None and package != cached[1]:
+        for old_version, old_package in packages:
+            if old_version < latest:
+                shutil.rmtree(old_package, ignore_errors=True)
+        if logs is not None:
+            logs.record("runtime_upgraded", fromVersion=cached[1].name, toVersion=package.name)
+    return package / "index.mjs", package.name
 
 
 def _token(data_dir: Path) -> str:
@@ -139,6 +270,7 @@ class ManagedSidecar:
         self._stderr_task: asyncio.Task | None = None
         self._stderr = deque(maxlen=4)
         self._ready = False
+        self.version: str | None = None
 
     async def start(self, data_dir: Path) -> tuple[str, str]:
         self._stderr.clear()
@@ -146,7 +278,8 @@ class ManagedSidecar:
         try:
             node, node_version = await _node_executable()
             step = "download"
-            entry = await _runtime(data_dir)
+            entry, sidecar_version = await _runtime(data_dir, self.logs)
+            self.version = sidecar_version
             step = "credentials"
             token = _token(data_dir)
             self.logs.protect(credential=token, data_dir=data_dir)
@@ -164,7 +297,7 @@ class ManagedSidecar:
             if not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", url):
                 raise ValueError("unexpected sidecar startup result")
             self._ready = True
-            self.logs.record("started", nodeVersion=node_version, port=int(url.rsplit(":", 1)[1]))
+            self.logs.record("started", nodeVersion=node_version, port=int(url.rsplit(":", 1)[1]), version=sidecar_version)
             return url, token
         except (OSError, TimeoutError, ValueError, ManagedSidecarError) as exc:
             await self.close()
@@ -225,6 +358,7 @@ class ManagedSidecar:
         self._stderr.append(summary)
 
     async def close(self) -> None:
+        self.version = None
         process, self._process = self._process, None
         reader, self._stderr_task = self._stderr_task, None
         self._ready = False

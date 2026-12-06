@@ -1,11 +1,11 @@
 from enum import Enum
-from pathlib import Path
 from types import SimpleNamespace
-import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from astrbot_plugin_youabode.ingress import (
+from _package import load_test_package
+
+load_test_package()
+from youabode_astrbot.ingress import (
     classify_message,
     resolve_call_id,
     resolve_scope,

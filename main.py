@@ -30,7 +30,7 @@ from .ingress import (
 )
 from .log_buffer import AdapterLogBuffer, error_type
 from .mailbox import FORCE_WAKE_INPUT, MAIL_TURN, NEW_CHAT, MailboxRoutes, MailTurn
-from .managed_sidecar import VERSION as MANAGED_VERSION, ManagedSidecar, ManagedSidecarError
+from .managed_sidecar import STABLE_VERSION_PATTERN, ManagedSidecar, ManagedSidecarError
 from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
@@ -132,7 +132,7 @@ class YouAbodePlugin(Star):
             self.logs.host_mode = "managed"
             managed = ManagedSidecar(self.logs)
             try:
-                base_url, token = await managed.start(StarTools.get_data_dir("astrbot_plugin_youabode"))
+                base_url, token = await managed.start(StarTools.get_data_dir("youabode_astrbot"))
             except ManagedSidecarError:
                 return
             except (OSError, RuntimeError, ValueError):
@@ -227,7 +227,11 @@ class YouAbodePlugin(Star):
             if self._meta is not None and not previously_connected:
                 features = self._meta.get("features")
                 features = features if isinstance(features, dict) else {}
-                version = MANAGED_VERSION if self.logs.host_mode == "managed" else self._meta.get("version")
+                version = self._meta.get("version")
+                if self.logs.host_mode == "managed" and self._managed_sidecar is not None:
+                    managed_version = self._managed_sidecar.version
+                    if isinstance(managed_version, str) and STABLE_VERSION_PATTERN.fullmatch(managed_version):
+                        version = managed_version
                 semver = version if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else None
                 enabled = ",".join(name for name in ("cmd", "move", "delta", "assets", "l2") if features.get(name) is True)
                 self.logs.record("connected", mode=self.logs.host_mode, features=enabled, version=semver)
@@ -580,12 +584,12 @@ class YouAbodePlugin(Star):
             return
         origin = route["origin"]
         if client.mailbox_scope(origin) != scope or not await SessionPluginManager.is_plugin_enabled_for_session(
-            origin, "astrbot_plugin_youabode",
+            origin, "youabode_astrbot",
         ):
             return
         config = self.context.get_config(umo=origin)
         plugin_set = config.get("plugin_set", ["*"])
-        if plugin_set != ["*"] and "astrbot_plugin_youabode" not in plugin_set:
+        if plugin_set != ["*"] and "youabode_astrbot" not in plugin_set:
             return
         selected = await self.context.conversation_manager.get_curr_conversation_id(origin)
         if state.get("reset"):
