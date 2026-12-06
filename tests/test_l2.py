@@ -45,15 +45,23 @@ class L2TransportTests(base.ClientSetup, IsolatedAsyncioTestCase):
         ))
         self.assertEqual(self.requests, [])
 
-    async def test_http_l2_conflict_logs_path_and_status_only(self):
-        self.responder.return_value = httpx.Response(409, json={"code": "mailbox_full"})
-        with self.assertLogs("astrbot_plugin_youabode.client", level="DEBUG") as logs:
-            self.assertIsNone(await self.client.hold_l2_message(
-                scope="test-scope", epoch=0, event_id="event", text="私密正文不写日志", actor_label="某人",
-            ))
-        self.assertIn("/v1/l2/ingress", str(logs.output))
-        self.assertNotIn("私密正文", str(logs.output))
-        self.assertNotIn("test-scope", str(logs.output))
+    async def test_http_l2_conflict_logs_request_id_and_safe_fields(self):
+        scope = "test-scope"
+        self.responder.return_value = httpx.Response(409, json={"code": "mailbox_full"},
+            headers={"X-Request-Id": "a1b2c3d4-1234-4567-8901-123456789abc"})
+        self.assertIsNone(await self.client.hold_l2_message(
+            scope=scope, epoch=0, event_id="event", text="私密正文不写日志", actor_label="某人",
+        ))
+        entry, = self.client.logs.snapshot()
+        self.assertEqual(entry["req"], "a1b2c3d4")
+        self.assertEqual(entry["scope"], self.client.mailbox_scope(scope)[:8])
+        self.assertEqual(entry["msg"], "Sidecar 返回非预期状态")
+        elapsed = entry["meta"].pop("elapsedMs")
+        self.assertGreaterEqual(elapsed, 0)
+        self.assertEqual(entry["meta"], {"route": "/v1/l2/ingress", "status": 409, "code": "mailbox_full"})
+        self.assertNotIn("私密正文", str(entry))
+        self.assertNotIn(scope, str(entry))
+        self.assertNotIn("某人", str(entry))
 
     async def test_settle_retries_same_payload_and_requires_applied(self):
         self.responder.side_effect = [

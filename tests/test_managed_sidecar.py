@@ -1,12 +1,14 @@
+import asyncio
 import hashlib
 import importlib
 import io
 import json
 from pathlib import Path
+import shutil
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -78,3 +80,38 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(self.runtime.ManagedSidecarError, "缺少 Node.js"):
                 await self.runtime.ManagedSidecar().start(Path(tmp))
             package.assert_not_awaited()
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 执行托管入口")
+    async def test_stderr_is_drained_before_readiness_and_forwarded_safely(self):
+        buffer = importlib.import_module("astrbot_plugin_youabode.log_buffer")
+        host = Mock()
+        logs = buffer.AdapterLogBuffer(host_logger=host)
+        managed = self.runtime.ManagedSidecar(logs)
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            entry = directory / "fixture.mjs"
+            entry.write_text(r"""
+export async function createHouseSidecar({ log, onLog }) {
+  await new Promise(resolve => process.stderr.write("fixture-private-noise".repeat(12_000) + "\n", resolve))
+  log({ status: 409, requestId: "aabbccdd-ffff-4444-9999-000000000000", scopeHash: "0123456789abcdef" })
+  onLog({ level: "warn", module: "http", req: "aabbccdd", scope: "01234567",
+    meta: { status: 409, code: "stale_epoch", error: "fixture-private-error" } })
+  return { url: "http://127.0.0.1:43210", async close() {} }
+}
+""", encoding="utf-8")
+            with patch.object(self.runtime, "_runtime", AsyncMock(return_value=entry)):
+                try:
+                    url, token = await asyncio.wait_for(managed.start(directory), timeout=5)
+                    self.assertEqual(url, "http://127.0.0.1:43210")
+                finally:
+                    await managed.close()
+            entries = logs.snapshot()
+            matched = [row for row in entries if row.get("req") == "aabbccdd"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["scope"], "01234567")
+            self.assertEqual(matched[0]["meta"], {"summary": "HTTP 409 stale_epoch"})
+            host.warning.assert_any_call(
+                "[youabode.core/sidecar] 内置 Sidecar 运行异常 req=aabbccdd scope=01234567 summary=HTTP 409 stale_epoch",
+            )
+            for private in (token, "fixture-private-noise", "fixture-private-error"):
+                self.assertNotIn(private, str(entries))

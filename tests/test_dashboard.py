@@ -1,5 +1,9 @@
+import asyncio
 import importlib
 import json
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 from time import time
@@ -40,14 +44,18 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         return await self.dashboard.console_request()
 
     async def test_dashboard_routes_reject_openapi_keys_and_other_sidecar_paths(self):
-        self.assertEqual(self.context.register_web_api.call_count, 3)
+        self.assertEqual(self.context.register_web_api.call_count, 4)
         for username in (None, "api_key:fixture"):
             self.request.username = username
             self.assertEqual((await self.console("GET", "bootstrap")).code, 403)
             self.assertEqual((await self.dashboard.bundle()).code, 403)
+            self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
         self.request.username = "fixture-dashboard"
         self.request.headers = {"sec-fetch-site": "cross-site"}
         self.assertEqual((await self.console("PUT", "draft", {})).code, 403)
+        self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
+        self.request.headers = {"origin": "https://other.invalid", "host": "dashboard.invalid"}
+        self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
         self.request.headers = {}
         for method, route in (("GET", "publish"), ("GET", "../v1/meta"), ("POST", "//sidecar.invalid")):
             self.assertEqual((await self.console(method, route)).code, 400)
@@ -86,3 +94,102 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [call.args[0].url.path for call in self.upstream.call_args_list], ["/app.js", "/api/house/events"],
         )
+
+    async def test_adapter_logs_and_stream_work_without_the_core(self):
+        self.dashboard._origin = None
+        self.dashboard.logs.host_mode = "managed"
+        self.dashboard.logs.record("configuration", reason="invalid_configuration")
+        data = (await self.dashboard.adapter_logs()).data
+        self.assertEqual((data["adapterName"], data["adapterVersion"], data["hostMode"]),
+                         ("astrbot_plugin_youabode", "0.1.0", "managed"))
+        self.assertEqual(data["entries"][0]["msg"], "筑由插件配置或环境异常")
+        self.request.query = {"session": self.session, "adapterOnly": "1"}
+        result = await self.dashboard.events()
+        try:
+            self.assertEqual(await anext(result.stream), b": connected\n\n")
+            self.dashboard.logs.record("bridge_failed", route="/app.js", status=502)
+            frame = (await asyncio.wait_for(anext(result.stream), timeout=1)).decode()
+            self.assertTrue(frame.startswith("event: adapter_log\n"))
+            self.assertEqual(json.loads(frame.split("data: ")[1])["msg"], "控制台桥接请求失败")
+        finally:
+            await result.stream.aclose()
+        self.upstream.assert_not_called()
+
+    async def test_proxy_supports_all_diagnostic_routes_and_logs_502(self):
+        self.upstream.side_effect = [
+            httpx.Response(200, json={"entries": []}),
+            httpx.Response(200, json={"enabled": True}),
+            httpx.Response(502, json={"code": "gateway"}),
+        ]
+        self.assertEqual((await self.console("GET", "logs")).data["body"], {"entries": []})
+        self.assertEqual((await self.console("PUT", "logs/debug", {"enabled": True})).data["httpStatus"], 200)
+        self.assertEqual((await self.console("GET", "logs/export-data")).data["httpStatus"], 502)
+        entry, = self.dashboard.logs.snapshot()
+        self.assertEqual(entry["meta"], {"route": "/api/house/logs/export-data", "status": 502})
+
+    async def test_adapter_events_do_not_split_core_frames(self):
+        partial_sent = asyncio.Event()
+        release = asyncio.Event()
+
+        class SplitFrames(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"event: log\n"
+                partial_sent.set()
+                await release.wait()
+                yield b"data: {}\n\n"
+
+        self.upstream.return_value = httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=SplitFrames(),
+        )
+        self.request.query = {"session": self.session}
+        result = await self.dashboard.events()
+        first = asyncio.create_task(anext(result.stream))
+        try:
+            await asyncio.wait_for(partial_sent.wait(), timeout=1)
+            self.dashboard.logs.record("configuration", reason="test")
+            self.assertTrue((await asyncio.wait_for(first, timeout=1)).startswith(b"event: adapter_log\n"))
+            release.set()
+            self.assertEqual(await asyncio.wait_for(anext(result.stream), timeout=1), b"event: log\ndata: {}\n\n")
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+            await result.stream.aclose()
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证侧栏静态脚本")
+    def test_bundle_failure_leaves_a_working_offline_download(self):
+        script = r"""
+import assert from 'node:assert/strict'
+const status = { textContent: '' }
+let button, clicked, blob
+const root = { querySelector() { return status }, append(element) { button = element } }
+globalThis.document = {
+  getElementById() { return root },
+  createElement(tag) {
+    if (tag === 'a') return { click() { clicked = this.download } }
+    return { addEventListener(type, listener) { this.listener = listener } }
+  },
+}
+globalThis.window = { AstrBotPluginView: {
+  async ready() {},
+  async apiGet(route) {
+    if (route === 'house/bundle') throw new Error('offline')
+    assert.equal(route, 'house/adapter-logs')
+    return { adapterName: 'astrbot_plugin_youabode', adapterVersion: '0.1.0',
+      hostMode: 'managed', entries: [{ ts: 0, level: 'warn', source: 'adapter',
+        module: 'dashboard', msg: '控制台桥接请求失败' }] }
+  },
+} }
+URL.createObjectURL = value => (blob = value, 'blob:fixture')
+URL.revokeObjectURL = () => {}
+await import('./pages/house/bridge.js')
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(button.textContent, '下载诊断日志')
+await button.listener()
+assert.match(clicked, /^youabode-diag-\d{8}-\d{6}\.log$/)
+assert.match(await blob.text(), /主仓版本: 离线不可达/)
+assert.match(await blob.text(), /\[adapter\/dashboard\] 控制台桥接请求失败/)
+assert.equal(status.textContent, '诊断日志已下载')
+"""
+        subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
+                       cwd=Path(__file__).resolve().parents[1], check=True, timeout=5, capture_output=True)

@@ -89,13 +89,15 @@ class ClientTests(ClientSetup, unittest.IsolatedAsyncioTestCase):
 
     async def test_http_timeout_does_not_log_exception_or_request_body(self):
         self.responder.side_effect = httpx.ReadTimeout("fixture-credential 不应回显正文")
-        with self.assertLogs("astrbot_plugin_youabode.client", level="DEBUG") as logs:
-            response = await self.client.post_ingress(
-                scope="scope", event_id="turn", shape="plain", addressed=True, text="不应回显正文",
-            )
-        self.assertIsNone(response)
-        self.assertNotIn("fixture-credential", str(logs.output))
-        self.assertNotIn("不应回显正文", str(logs.output))
+        self.assertIsNone(await self.client.post_ingress(
+            scope="fixture-scope", event_id="fixture-event", shape="plain", addressed=True, text="不应回显正文",
+        ))
+        entry, = self.client.logs.snapshot()
+        self.assertEqual(entry["msg"], "Sidecar 请求失败或超时")
+        self.assertEqual(entry["meta"]["route"], "/v1/ingress")
+        self.assertEqual(entry["meta"]["errorType"], "ReadTimeout")
+        self.assertNotIn("fixture-credential", str(entry))
+        self.assertNotIn("不应回显正文", str(entry))
 
     async def test_wall_clock_deadline_and_invalid_responses_degrade(self):
         async def pending(*args, **kwargs):
@@ -316,7 +318,7 @@ class PluginTests(PluginSetup, unittest.IsolatedAsyncioTestCase):
         ), patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
             await self.plugin.initialize()
         managed.start.assert_awaited_once_with("fixture-directory")
-        client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500)
+        client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500, logs=self.plugin.logs)
         await self.plugin.terminate()
         managed.close.assert_awaited_once()
 

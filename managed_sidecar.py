@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import hashlib
 import io
 import json
@@ -11,6 +12,8 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 import httpx
+
+from .log_buffer import AdapterLogBuffer, error_type, safe_code
 
 
 VERSION = "0.1.1"
@@ -107,7 +110,7 @@ def _token(data_dir: Path) -> str:
     return token
 
 
-async def _node_executable() -> str:
+async def _node_executable() -> tuple[str, str]:
     executable = shutil.which("node")
     if not executable:
         raise ManagedSidecarError("缺少 Node.js。请使用 AstrBot 官方 Docker 或安装 Node.js 22.19 / 24 以上版本")
@@ -125,45 +128,119 @@ async def _node_executable() -> str:
     if process.returncode == 0 and match:
         major, minor = map(int, match.groups())
         if major >= 24 or major == 22 and minor >= 19:
-            return executable
+            return executable, output.decode("ascii").strip()
     raise ManagedSidecarError("当前 Node.js 版本不受支持，请使用 Node.js 22.19 / 24 以上版本")
 
 
 class ManagedSidecar:
-    def __init__(self):
+    def __init__(self, logs: AdapterLogBuffer | None = None):
+        self.logs = logs if logs is not None else AdapterLogBuffer()
         self._process: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr = deque(maxlen=4)
+        self._ready = False
 
     async def start(self, data_dir: Path) -> tuple[str, str]:
+        self._stderr.clear()
+        step = "node"
         try:
-            node = await _node_executable()
+            node, node_version = await _node_executable()
+            step = "download"
             entry = await _runtime(data_dir)
+            step = "credentials"
             token = _token(data_dir)
+            self.logs.protect(credential=token, data_dir=data_dir)
             env = {key: value for key, value in os.environ.items() if key not in {"NODE_OPTIONS", "NODE_PATH"}}
+            step = "spawn"
             self._process = await asyncio.create_subprocess_exec(
                 node, str(Path(__file__).with_name("managed_sidecar.mjs")), str(entry), str(data_dir / "house"),
                 env={**env, "HOUSE_API_TOKEN": token}, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
+            self._stderr_task = asyncio.create_task(self._read_stderr(self._process))
+            step = "ready"
             line = await asyncio.wait_for(self._process.stdout.readline(), timeout=12)
             url = line.decode("ascii").strip()
             if not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", url):
                 raise ValueError("unexpected sidecar startup result")
+            self._ready = True
+            self.logs.record("started", nodeVersion=node_version, port=int(url.rsplit(":", 1)[1]))
             return url, token
-        except (OSError, TimeoutError, ValueError) as exc:
+        except (OSError, TimeoutError, ValueError, ManagedSidecarError) as exc:
             await self.close()
+            self.logs.record("startup_failed", step=step, reason=error_type(exc), stderr=" | ".join(self._stderr) or None)
+            if isinstance(exc, ManagedSidecarError):
+                raise
             raise ManagedSidecarError("筑由本地运行时启动失败，请检查插件数据目录后重载") from exc
         except asyncio.CancelledError:
             await self.close()
             raise
 
+    async def _read_stderr(self, process) -> None:
+        line = bytearray()
+        truncated = False
+        while chunk := await process.stderr.read(4096):
+            for index, part in enumerate(chunk.split(b"\n")):
+                if index:
+                    if line or truncated:
+                        self._record_stderr(line, truncated)
+                    line.clear()
+                    truncated = False
+                if not truncated:
+                    if len(line) + len(part) <= 4096:
+                        line.extend(part)
+                    else:
+                        line.clear()
+                        truncated = True
+        if line or truncated:
+            self._record_stderr(line, truncated)
+        code = await process.wait()
+        if self._process is process and self._ready:
+            self.logs.sidecar_stderr("error" if code else "warn", "unexpected_exit", exit_code=code)
+
+    def _record_stderr(self, line: bytearray, truncated: bool) -> None:
+        try:
+            data = None if truncated else json.loads(line)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict) or data.get("level") not in ("warn", "error"):
+            summary = "oversized_stderr" if truncated else "unstructured_stderr"
+            self.logs.sidecar_stderr("warn", summary)
+        else:
+            status = data.get("status")
+            code = safe_code(data.get("code"))
+            kind = data.get("summary")
+            module = data.get("module")
+            if type(status) is int and 400 <= status <= 599:
+                summary = f"HTTP {status}"
+            elif kind in ("startup_failed", "close_failed"):
+                summary = kind
+            elif module in ("sidecar", "storage", "http", "l2"):
+                summary = module
+            else:
+                summary = "structured_stderr"
+            if code:
+                summary += f" {code}"
+            self.logs.sidecar_stderr(data["level"], summary, req=data.get("req"), scope=data.get("scope"))
+        self._stderr.append(summary)
+
     async def close(self) -> None:
         process, self._process = self._process, None
+        reader, self._stderr_task = self._stderr_task, None
+        self._ready = False
         if process is None:
             return
         process.stdin.close()
         try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except TimeoutError:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+        finally:
+            if reader is not None:
+                try:
+                    await asyncio.wait_for(reader, timeout=1)
+                except TimeoutError:
+                    pass

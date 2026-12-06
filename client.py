@@ -1,11 +1,12 @@
 import asyncio
 import hmac
-import logging
+import re
+from time import perf_counter
 from typing import Any
 
 import httpx
 
-logger = logging.getLogger(__name__)
+from .log_buffer import AdapterLogBuffer, error_type, safe_code
 
 
 def _bounded_utf16(value: str, limit: int) -> str:
@@ -15,7 +16,9 @@ def _bounded_utf16(value: str, limit: int) -> str:
 
 
 class YouAbodeClient:
-    def __init__(self, base_url: str, api_token: str, timeout_ms: int = 500):
+    def __init__(self, base_url: str, api_token: str, timeout_ms: int = 500, *, logs: AdapterLogBuffer | None = None):
+        self.logs = logs if logs is not None else AdapterLogBuffer()
+        self.logs.protect(credential=api_token)
         self._route_key = api_token.encode("utf-8")
         self._timeout = max(0.05, float(timeout_ms) / 1000.0)
         self._http = httpx.AsyncClient(
@@ -26,20 +29,37 @@ class YouAbodeClient:
         )
 
     async def _request(self, method: str, route: str, **kwargs) -> dict[str, Any] | None:
+        start = perf_counter()
+        body = kwargs.get("json") or {}
+        raw_scope = body.get("scope") if isinstance(body, dict) else None
+        scope = self.mailbox_scope(raw_scope) if isinstance(raw_scope, str) else None
+        fields = {"route": route, "scope": scope}
+
+        def elapsed():
+            return round((perf_counter() - start) * 1000)
+
         try:
             response = await asyncio.wait_for(
                 self._http.request(method, route, **kwargs), timeout=self._timeout
             )
+            req = response.headers.get("x-request-id", "")
+            if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", req, re.I):
+                fields["req"] = req
             if response.status_code != 200:
-                logger.debug("筑由 %s 返回 HTTP %d", route, response.status_code)
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
+                code = safe_code(error.get("code")) if isinstance(error, dict) else None
+                self.logs.record("request_status", **fields, status=response.status_code, code=code, elapsedMs=elapsed())
                 return None
             data = response.json()
-        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, RuntimeError):
-            logger.debug("筑由 %s 请求失败", route)
+            if not isinstance(data, dict):
+                raise ValueError("invalid_json_object")
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, RuntimeError) as exc:
+            self.logs.record("request_failed", **fields, errorType=error_type(exc), elapsedMs=elapsed())
             return None
-        if not isinstance(data, dict):
-            logger.debug("筑由 %s 返回的 JSON 不是对象", route)
-            return None
+        self.logs.record("request_ok", **fields, elapsedMs=elapsed())
         return data
 
     async def get_meta(self) -> dict[str, Any] | None:
@@ -111,7 +131,7 @@ class YouAbodeClient:
             response = await self._request("POST", "/v1/l2/settle", json=body)
             if (response or {}).get("applied") is True:
                 return True
-        logger.warning("筑由代收投递结果登记失败")
+        self.logs.record("mail_failed", scope=self.mailbox_scope(scope), step="settle", errorType="SettlementRejected")
         return False
 
     async def get_context(

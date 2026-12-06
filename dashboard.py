@@ -1,18 +1,23 @@
+import asyncio
 import base64
+import json
 import re
 from time import time
+from urllib.parse import urlsplit
 
 import httpx
 from astrbot.api.web import error_response, json_response, request, stream_response
+
+from .log_buffer import AdapterLogBuffer
 
 
 PREFIX = "/astrbot_plugin_youabode/house"
 # Sidecar 允许 1 MiB 请求体，Bridge 外层需要容纳路径与页面会话标识。
 BODY_LIMIT = 1024 * 1024 + 1024
 CONSOLE_ROUTES = {
-    "GET": frozenset({"bootstrap", "state", "draft", "templates", "export/l3"}),
+    "GET": frozenset({"bootstrap", "state", "draft", "templates", "export/l3", "logs", "logs/export-data"}),
     "POST": frozenset({"auth/verify", "draft/preview-publish", "publish"}),
-    "PUT": frozenset({"draft", "schedule", "baked-prompts", "agent-profile"}),
+    "PUT": frozenset({"draft", "schedule", "baked-prompts", "agent-profile", "logs/debug"}),
     "DELETE": frozenset({"draft"}),
 }
 
@@ -20,13 +25,18 @@ CONSOLE_ROUTES = {
 class HouseDashboard:
     """在 AstrBot 登录态内提供控制台，保留 Sidecar 自己的解锁校验。"""
 
-    def __init__(self, context, base_url: httpx.URL):
-        self._origin = base_url.copy_with(path="/")
+    def __init__(self, context, base_url: httpx.URL | None = None, *, logs: AdapterLogBuffer | None = None):
+        self._origin = base_url.copy_with(path="/") if base_url is not None else None
+        self.logs = logs if logs is not None else AdapterLogBuffer()
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(25, connect=3), trust_env=False)
         self._sessions: dict[tuple[str, str], str] = {}
         context.register_web_api(f"{PREFIX}/bundle", self.bundle, ["GET"], "加载筑由控制台")
         context.register_web_api(f"{PREFIX}/request", self.console_request, ["POST"], "访问筑由控制台")
         context.register_web_api(f"{PREFIX}/events", self.events, ["GET"], "订阅房屋动态")
+        context.register_web_api(f"{PREFIX}/adapter-logs", self.adapter_logs, ["GET"], "日志")
+
+    def connect(self, url: httpx.URL) -> None:
+        self._origin = url.copy_with(path="/")
 
     async def close(self) -> None:
         self._sessions.clear()
@@ -40,7 +50,30 @@ class HouseDashboard:
             return name
         return None
 
+    @staticmethod
+    def _same_origin() -> bool:
+        site = request.headers.get("sec-fetch-site")
+        if site == "same-origin":
+            return True
+        if site not in (None, "none"):
+            return False
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        return parsed.scheme in ("http", "https") and parsed.netloc == request.headers.get("host")
+
+    async def adapter_logs(self):
+        if not self._dashboard_user() or not self._same_origin():
+            return error_response("请从 AstrBot 管理面板访问房屋", status_code=403)
+        return json_response(self.logs.dashboard_snapshot())
+
     async def _send(self, method, path, *, key=None, body=None, stream=False):
+        if self._origin is None:
+            return None
         headers = {}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -59,16 +92,17 @@ class HouseDashboard:
             self._http.cookies.clear()
 
     async def bundle(self):
-        if not self._dashboard_user():
+        if not self._dashboard_user() or not self._same_origin():
             return error_response("请先登录 AstrBot 管理面板", status_code=403)
         response = await self._send("GET", "/app.js")
         if response is None or response.status_code != 200 or "javascript" not in response.headers.get("content-type", ""):
+            self.logs.record("bridge_failed", route="/app.js", status=502)
             return error_response("无法加载筑由控制台资源", status_code=502)
         return json_response({"source": response.text})
 
     async def console_request(self):
         user = self._dashboard_user()
-        if not user or request.headers.get("sec-fetch-site") == "cross-site":
+        if not user or not self._same_origin():
             return error_response("请从 AstrBot 管理面板访问房屋", status_code=403)
         if (request.content_type or "").split(";", 1)[0].strip().lower() != "application/json":
             return error_response("房屋控制台请求格式不正确", status_code=400)
@@ -95,8 +129,11 @@ class HouseDashboard:
             method, f"/api/house/{route}", key=key, body=body if method in ("POST", "PUT") else None,
         )
         if response is None or response.is_redirect:
+            self.logs.record("bridge_failed", route=f"/api/house/{route}", status=502)
             return json_response({"httpStatus": 502, "body": {"message": "房屋服务暂时不可用"}})
         status = response.status_code
+        if status == 502:
+            self.logs.record("bridge_failed", route=f"/api/house/{route}", status=status)
         if status == 401:
             self._sessions.pop(key, None)
         if route == "auth/verify" and status == 204:
@@ -113,28 +150,67 @@ class HouseDashboard:
         try:
             return json_response({"httpStatus": status, "body": response.json()})
         except ValueError:
+            if status != 502:
+                self.logs.record("bridge_failed", route=f"/api/house/{route}", status=502)
             return json_response({"httpStatus": 502, "body": {"message": "房屋服务响应格式不正确"}})
 
     async def events(self):
         user, session = self._dashboard_user(), request.query.get("session", "")
-        if not user or not re.fullmatch(r"[0-9a-f]{32}", session):
+        if not user or not self._same_origin() or not re.fullmatch(r"[0-9a-f]{32}", session):
             return error_response("请从 AstrBot 管理面板访问房屋", status_code=403)
-        response = await self._send("GET", "/api/house/events", key=(user, session), stream=True)
-        if response is None:
-            return error_response("房屋动态暂时不可用", status_code=502)
-        if response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
-            await response.aclose()
-            return error_response("房屋动态暂时不可用", status_code=502)
+        response = None
+        if request.query.get("adapterOnly") != "1":
+            response = await self._send("GET", "/api/house/events", key=(user, session), stream=True)
+            if response is None or response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
+                if response is not None:
+                    await response.aclose()
+                self.logs.record("bridge_failed", route="/api/house/events", status=502)
+                return error_response("房屋动态暂时不可用", status_code=502)
+        return stream_response(self._relay(response), headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
-        async def relay():
+    async def _relay(self, response):
+        upstream = _frames(response) if response is not None else None
+        async with self.logs.subscribe() as queue:
+            adapter = asyncio.create_task(queue.get())
+            core = asyncio.create_task(anext(upstream, None)) if upstream is not None else None
             try:
-                async for chunk in response.aiter_bytes():
-                    yield chunk
-            except httpx.HTTPError:
-                pass
+                if upstream is None:
+                    yield b": connected\n\n"
+                while True:
+                    active = [adapter, core] if core is not None else [adapter]
+                    done, _ = await asyncio.wait(active, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        yield b": heartbeat\n\n"
+                    if adapter in done:
+                        data = json.dumps(adapter.result(), ensure_ascii=False, separators=(",", ":"))
+                        adapter = asyncio.create_task(queue.get())
+                        yield f"event: adapter_log\ndata: {data}\n\n".encode()
+                    if core in done:
+                        frame = core.result()
+                        if frame is None:
+                            # AstrBot 4.29.1 的页面桥接不会把正常结束转给 onClose。
+                            yield b"\n\nevent: youabode.disconnect\ndata: {}\n\n"
+                            return
+                        core = asyncio.create_task(anext(upstream, None))
+                        yield frame
             finally:
-                await response.aclose()
-            # v4.29.1 的页面桥接不会把流正常结束转给 onClose。
-            yield b"\n\nevent: youabode.disconnect\ndata: {}\n\n"
+                for task in (adapter, core):
+                    if task is not None:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                if response is not None:
+                    await response.aclose()
 
-        return stream_response(relay(), headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+async def _frames(response):
+    # 按完整 SSE 帧转发，避免在上游分块边界把一条事件拆开。
+    lines = []
+    try:
+        async for line in response.aiter_lines():
+            if line:
+                lines.append(line)
+            elif lines:
+                yield ("\n".join(lines) + "\n\n").encode()
+                lines.clear()
+    except httpx.HTTPError:
+        pass

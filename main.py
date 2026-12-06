@@ -28,8 +28,9 @@ from .ingress import (
     resolve_turn_id,
     sanitize_tool_parameters,
 )
+from .log_buffer import AdapterLogBuffer, error_type
 from .mailbox import FORCE_WAKE_INPUT, MAIL_TURN, NEW_CHAT, MailboxRoutes, MailTurn
-from .managed_sidecar import ManagedSidecar, ManagedSidecarError
+from .managed_sidecar import VERSION as MANAGED_VERSION, ManagedSidecar, ManagedSidecarError
 from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
@@ -72,6 +73,7 @@ class YouAbodePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self.logs = AdapterLogBuffer(host_logger=logger)
         self.client: YouAbodeClient | None = None
         self._meta: dict | None = None
         self._meta_until = 0.0
@@ -83,24 +85,39 @@ class YouAbodePlugin(Star):
         self._routes = MailboxRoutes(self)
         self._mail_worker: asyncio.Task | None = None
 
+    def _register_dashboard(self) -> None:
+        if not callable(getattr(self.context, "register_web_api", None)):
+            self.logs.record("configuration", reason="web_api_unavailable")
+            return
+        try:
+            from .dashboard import HouseDashboard
+        except ImportError:
+            self.logs.record("configuration", reason="web_api_unavailable")
+        else:
+            self._dashboard = HouseDashboard(self.context, logs=self.logs)
+
     async def initialize(self) -> None:
+        self._register_dashboard()
         base_url = self.config.get("base_url", "")
         token = self.config.get("api_token", "")
         if not isinstance(token, str) or not isinstance(base_url, str):
-            logger.warning("筑由 Sidecar 配置无效")
+            self.logs.record("configuration", reason="invalid_configuration")
             return
         base_url, token = base_url.strip(), token.strip()
+        self.logs.protect(credential=token)
         if base_url in ("", DEFAULT_EXTERNAL_URL) and not token:
-            managed = ManagedSidecar()
+            self.logs.host_mode = "managed"
+            managed = ManagedSidecar(self.logs)
             try:
                 base_url, token = await managed.start(StarTools.get_data_dir("astrbot_plugin_youabode"))
-            except ManagedSidecarError as exc:
-                logger.warning("%s", exc)
+            except ManagedSidecarError:
                 return
             except (OSError, RuntimeError, ValueError):
-                logger.warning("筑由插件数据目录不可用")
+                self.logs.record("configuration", reason="data_dir_unavailable")
                 return
             self._managed_sidecar = managed
+        else:
+            self.logs.host_mode = "external"
         try:
             base_url = base_url or DEFAULT_EXTERNAL_URL
             url = httpx.URL(base_url)
@@ -109,22 +126,17 @@ class YouAbodePlugin(Star):
                 or url.userinfo or url.query or url.fragment
                 or not re.fullmatch(r"[\x21-\x2b\x2d-\x7e]+", token)
             ):
-                logger.warning("筑由 Sidecar 地址或凭证无效")
+                self.logs.record("configuration", reason="invalid_address_or_credential")
                 await self._close_managed_sidecar()
                 return
-            self.client = YouAbodeClient(base_url, token, self.config.get("timeout_ms", 500))
+            self.client = YouAbodeClient(base_url, token, self.config.get("timeout_ms", 500), logs=self.logs)
         except (httpx.InvalidURL, TypeError, ValueError, OverflowError):
-            logger.warning("筑由 Sidecar 配置无效")
+            self.logs.record("configuration", reason="invalid_configuration")
             await self._close_managed_sidecar()
             return
         try:
-            if callable(getattr(self.context, "register_web_api", None)):
-                try:
-                    from .dashboard import HouseDashboard
-                except ImportError:
-                    logger.warning("当前 AstrBot 未提供筑由控制台所需的 Web API")
-                else:
-                    self._dashboard = HouseDashboard(self.context, url)
+            if self._dashboard is not None:
+                self._dashboard.connect(url)
             await self._ensure_meta(force=True)
             await self._routes.load()
             self._mail_worker = asyncio.create_task(self._poll_mailboxes())
@@ -135,7 +147,11 @@ class YouAbodePlugin(Star):
     async def _close_managed_sidecar(self) -> None:
         managed, self._managed_sidecar = self._managed_sidecar, None
         if managed is not None:
-            await managed.close()
+            try:
+                await managed.close()
+            except Exception as exc:
+                self.logs.record("cleanup", step="sidecar", error=error_type(exc))
+                raise
 
     def _remove_move_tool(self) -> None:
         if self._tool is not None:
@@ -150,7 +166,10 @@ class YouAbodePlugin(Star):
 
     async def _close_plugin_resources(self) -> None:
         if self._dashboard is not None:
-            await self._dashboard.close()
+            try:
+                await self._dashboard.close()
+            except Exception as exc:
+                self.logs.record("cleanup", step="dashboard", error=error_type(exc))
             self._dashboard = None
         if self._mail_worker is not None:
             self._mail_worker.cancel()
@@ -163,15 +182,15 @@ class YouAbodePlugin(Star):
             self._wake_events.clear()
             try:
                 self._remove_move_tool()
-            except Exception:
-                logger.warning("筑由移动工具清理失败")
+            except Exception as exc:
+                self.logs.record("cleanup", step="move_tool", error=error_type(exc))
             finally:
                 self._tool = None
                 if client is not None:
                     try:
                         await client.aclose()
-                    except Exception:
-                        logger.warning("筑由 Sidecar 客户端关闭失败")
+                    except Exception as exc:
+                        self.logs.record("cleanup", step="client", error=error_type(exc))
 
     async def _ensure_meta(self, force: bool = False) -> dict | None:
         async with self._meta_lock:
@@ -180,13 +199,21 @@ class YouAbodePlugin(Star):
             if not force and time.monotonic() < self._meta_until:
                 return self._meta
 
+            previously_connected = self._meta is not None
             self._meta = await self.client.get_meta()
+            if self._meta is not None and not previously_connected:
+                features = self._meta.get("features")
+                features = features if isinstance(features, dict) else {}
+                version = MANAGED_VERSION if self.logs.host_mode == "managed" else self._meta.get("version")
+                semver = version if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) else None
+                enabled = ",".join(name for name in ("cmd", "move", "delta", "assets", "l2") if features.get(name) is True)
+                self.logs.record("connected", mode=self.logs.host_mode, features=enabled, version=semver)
             published = (self._meta or {}).get("published") is True
             self._meta_until = time.monotonic() + (30 if published else 5)
             try:
                 self._sync_move_tool(self._meta or {})
             except Exception:
-                logger.warning("筑由移动工具同步失败")
+                self.logs.record("configuration", reason="move_tool_sync_failed")
             return self._meta
 
     def _sync_move_tool(self, meta: dict) -> None:
@@ -256,6 +283,7 @@ class YouAbodePlugin(Star):
                     event.stop_event()
                     return
                 reply = await self._force_wake(event, client, origin)
+                self.logs.record("ingress", action="wake", mode=self.logs.host_mode)
                 if isinstance(reply, MailTurn):
                     try:
                         if request := await self._mail_request(event, reply):
@@ -279,6 +307,7 @@ class YouAbodePlugin(Star):
         )
         if not response:
             return
+        self.logs.record("ingress", action="status", mode=self.logs.host_mode)
         if response.get("decision") == "suppress":
             event.stop_event()
             return
@@ -465,8 +494,8 @@ class YouAbodePlugin(Star):
         try:
             if text and turn.route and await self._can_send_mail(event, client, turn):
                 turn.sent = await send_proactive_mail_reply(event, turn.route, text)
-        except Exception:
-            logger.warning("筑由代收回复发送失败")
+        except Exception as exc:
+            self.logs.record("mail_failed", step="send", errorType=error_type(exc), scope=turn.scope)
         await self._settle_mail_reply(event, client, turn)
 
     @filter.after_message_sent(priority=100)
@@ -488,11 +517,13 @@ class YouAbodePlugin(Star):
                 "epoch": turn.epoch, "receipt": turn.receipt, "expires": turn.batch.get("expiresAt"),
             })
             if saved:
-                await self._retry_settlement(client, turn.scope)
+                settled = await self._retry_settlement(client, turn.scope)
             else:
-                await client.settle_l2_batch(
+                settled = await client.settle_l2_batch(
                     scope=turn.scope, epoch=turn.epoch, receipt=turn.receipt, outcome="delivered",
                 )
+            self.logs.record("delivered", scope=turn.scope, trigger=turn.trigger,
+                             count=len(turn.batch.get("messages") or []), settled=settled is True)
         if not turn.sent:
             event.stop_event()
             await self._finish_mail(client, turn)
@@ -508,8 +539,8 @@ class YouAbodePlugin(Star):
                             await self._retry_settlement(client, scope)
                     for ready in await client.ready_l2_scopes():
                         await self._release_mailbox(client, ready)
-            except Exception:
-                logger.warning("筑由代收后台检查失败")
+            except Exception as exc:
+                self.logs.record("mail_failed", step="poll", errorType=error_type(exc))
             await asyncio.sleep(MAIL_POLL_SECONDS)
 
     async def _release_mailbox(self, client, ready) -> None:
@@ -686,6 +717,7 @@ class YouAbodePlugin(Star):
             if isinstance(turn, MailTurn) and turn.wake_text:
                 req.extra_user_content_parts.append(TextPart(text=turn.wake_text).mark_as_temp())
             event.set_extra("youabode_ctx_injected", True)
+            self.logs.record("ingress", action="snapshot", mode=self.logs.host_mode)
 
         if not isinstance(turn, MailTurn) and self._move_available():
             if req.func_tool is None:

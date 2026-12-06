@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 
-from astrbot.api import logger
+from .log_buffer import error_type
 
 
 MAIL_TURN = "youabode_mail_turn"
@@ -59,8 +59,8 @@ class MailboxRoutes:
             candidate = {**self.routes, scope: {**current, **values}}
             try:
                 await self.star.put_kv_data(self.key, candidate)
-            except Exception:
-                logger.warning("筑由会话路由登记失败")
+            except Exception as exc:
+                self.star.logs.record("mail_failed", step="route_registration", errorType=error_type(exc), scope=scope)
                 return False
             self.routes = candidate
             return True
