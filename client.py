@@ -28,6 +28,9 @@ class YouAbodeClient:
             trust_env=False,
         )
 
+    def retarget(self, base_url: str) -> None:
+        self._http.base_url = httpx.URL(base_url)
+
     async def _request(self, method: str, route: str, **kwargs) -> dict[str, Any] | None:
         start = perf_counter()
         body = kwargs.get("json") or {}

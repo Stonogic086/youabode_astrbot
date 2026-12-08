@@ -17,6 +17,7 @@ import zlib
 import httpx
 
 from .log_buffer import AdapterLogBuffer, error_type, safe_code
+from .update_state import load_update_state, now_ms, save_update_state
 
 
 UPSTREAM = "Stonogic086/youabode"
@@ -64,6 +65,11 @@ def parse_compatible_version(tag: str) -> tuple[tuple[int, int, int], str] | Non
     return None
 
 
+def is_compatible_version(version: str) -> bool:
+    parsed = _stable_version(version)
+    return parsed is not None and MIN_VERSION <= parsed < MAX_EXCLUSIVE_VERSION
+
+
 def asset_url(version: str) -> str:
     return f"https://github.com/{UPSTREAM}/releases/download/v{version}/youabode-{version}.tgz"
 
@@ -98,7 +104,17 @@ async def _latest_release(http: httpx.AsyncClient) -> tuple[tuple[int, int, int]
     return latest
 
 
-async def _download(http: httpx.AsyncClient, version: str, size: int, digest: str) -> bytes:
+async def _download(
+    http: httpx.AsyncClient,
+    version: str,
+    size: int,
+    digest: str,
+    *,
+    on_progress=None,
+    on_verifying=None,
+) -> bytes:
+    if type(size) is not int or not (0 < size <= MAX_BYTES):
+        raise ValueError("upstream asset size out of bounds")
     body = bytearray()
     async with asyncio.timeout(DOWNLOAD_TIMEOUT_SECONDS):
         async with http.stream("GET", asset_url(version), timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
@@ -107,6 +123,10 @@ async def _download(http: httpx.AsyncClient, version: str, size: int, digest: st
                 if len(body) + len(chunk) > size:
                     raise ValueError("upstream asset exceeds expected size")
                 body.extend(chunk)
+                if on_progress is not None:
+                    on_progress(len(body), size)
+    if on_verifying is not None:
+        on_verifying()
     if len(body) != size or "sha256:" + hashlib.sha256(body).hexdigest() != digest:
         raise ValueError("upstream asset digest mismatch")
     return bytes(body)
@@ -114,10 +134,18 @@ async def _download(http: httpx.AsyncClient, version: str, size: int, digest: st
 
 def _unpack(data: bytes, target: Path, version: str) -> None:
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        members = archive.getmembers()
+        if len(members) > 256:
+            raise ValueError("upstream archive has too many entries")
+        total = 0
+        by_name = {member.name: member for member in members}
         for name in UPSTREAM_FILES:
-            member = archive.getmember(f"package/{name}")
-            if not member.isfile() or not 0 < member.size <= MAX_BYTES:
+            member = by_name.get(f"package/{name}")
+            if member is None or not member.isfile() or not 0 < member.size <= MAX_BYTES:
                 raise ValueError("invalid upstream archive member")
+            total += member.size
+            if total > MAX_BYTES * 2:
+                raise ValueError("upstream archive exceeds extracted size limit")
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
             with archive.extractfile(member) as source, path.open("wb") as destination:
@@ -128,12 +156,33 @@ def _unpack(data: bytes, target: Path, version: str) -> None:
 
 
 def _complete_package(package: Path) -> bool:
-    return not package.is_symlink() and package.is_dir() and all(
-        (package / name).is_file() for name in UPSTREAM_FILES
-    )
+    if package.is_symlink() or not package.is_dir():
+        return False
+    try:
+        root = package.resolve(strict=True)
+    except OSError:
+        return False
+    for name in UPSTREAM_FILES:
+        current = package
+        parts = Path(name).parts
+        for part in parts[:-1]:
+            current = current / part
+            if current.is_symlink() or not current.is_dir():
+                return False
+        target = current / parts[-1]
+        if target.is_symlink() or not target.is_file():
+            return False
+        try:
+            if not target.resolve(strict=True).is_relative_to(root):
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _cached_packages(cache: Path) -> list[tuple[tuple[int, int, int], Path]]:
+    if not cache.is_dir():
+        return []
     packages = []
     for package in cache.iterdir():
         parsed = _stable_version(package.name)
@@ -144,22 +193,6 @@ def _cached_packages(cache: Path) -> list[tuple[tuple[int, int, int], Path]]:
 
 def _latest_compatible_cache(packages: list[tuple[tuple[int, int, int], Path]]) -> tuple[tuple[int, int, int], Path] | None:
     return max((item for item in packages if MIN_VERSION <= item[0] < MAX_EXCLUSIVE_VERSION), default=None)
-
-
-def _read_update_check(cache: Path) -> int | None:
-    try:
-        data = json.loads((cache / ".update-check.json").read_bytes())
-    except (OSError, ValueError, RecursionError):
-        return None
-    checked_at = data.get("checkedAt") if isinstance(data, dict) else None
-    return checked_at if type(checked_at) is int and checked_at > 0 else None
-
-
-def _write_update_check(cache: Path, checked_at: int) -> None:
-    with TemporaryDirectory(dir=cache) as temporary:
-        staged = Path(temporary) / ".update-check.json"
-        staged.write_text(json.dumps({"checkedAt": checked_at}), encoding="utf-8")
-        staged.replace(cache / staged.name)
 
 
 def _install(data: bytes, package: Path) -> None:
@@ -175,58 +208,104 @@ def _install(data: bytes, package: Path) -> None:
                 raise
 
 
-async def _runtime(data_dir: Path, logs: AdapterLogBuffer | None = None, now: int | None = None) -> tuple[Path, str]:
+def resolve_local_package(cache: Path, preferred_version: str | None = None) -> Path | None:
+    """选择本地已校验的兼容运行包：优先指定健康版本，其次最新兼容缓存。"""
+    if preferred_version and is_compatible_version(preferred_version):
+        preferred = cache / preferred_version
+        if _complete_package(preferred):
+            return preferred
+    latest = _latest_compatible_cache(_cached_packages(cache))
+    return latest[1] if latest is not None else None
+
+
+def local_bundle_source(data_dir: Path, preferred_version: str | None = None) -> str | None:
+    """在 Sidecar 离线时，从本地已校验运行包读取控制台前端代码。"""
     cache = data_dir / "runtime"
-    current_now = int(time()) if now is None else int(now)
-    cached = None
+    state = load_update_state(cache)
+    package = resolve_local_package(cache, preferred_version or state.get("lastHealthyVersion"))
+    if package is None:
+        return None
+    bundle = package / "house-web" / "app.js"
+    try:
+        return bundle.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def prune_old_packages(cache: Path, keep_versions: set[str]) -> None:
+    """仅在切换并验证通过后清理旧包，始终保留当前与上一健康版本用于回滚。"""
+    for _, package in _cached_packages(cache):
+        if package.name not in keep_versions:
+            shutil.rmtree(package, ignore_errors=True)
+
+
+async def probe_sidecar_meta(url: str, token: str) -> dict | None:
+    """校验新启动或恢复的 Sidecar 已通过 /v1/meta 就绪握手。"""
+    try:
+        async with httpx.AsyncClient(
+            base_url=url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(PROBE_TIMEOUT_SECONDS, connect=2),
+            trust_env=False,
+        ) as http:
+            response = await http.get("/v1/meta")
+            if response.status_code != 200:
+                return None
+            meta = response.json()
+            if isinstance(meta, dict) and type(meta.get("apiMajor")) is int and meta["apiMajor"] == 1 and meta.get("ready") is True:
+                return meta
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+async def _runtime(data_dir: Path, logs: AdapterLogBuffer | None = None, now: int | None = None) -> tuple[Path, str]:
+    """解析启动运行包：已有本地兼容包时优先直接启动（可离线且不静默覆盖），无本地包时首次拉取安装。"""
+    cache = data_dir / "runtime"
+    current_ms = now_ms() if now is None else int(now) * 1000
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        cached = _latest_compatible_cache(_cached_packages(cache))
-        if cached is not None:
-            checked_at = _read_update_check(cache)
-            if checked_at is not None and 0 <= current_now - checked_at < UPDATE_CHECK_INTERVAL_SECONDS:
-                package = cached[1]
-                return package / "index.mjs", package.name
+        state = load_update_state(cache)
+        # 若上次更新在切换途中异常中断，启动时优先恢复最后已提交的健康版本（待真正探活后再清理 pendingSwitch）。
+        preferred = state.get("lastHealthyVersion")
+        if state.get("pendingSwitch"):
+            preferred = state["pendingSwitch"].get("fromVersion") or preferred
 
+        local = resolve_local_package(cache, preferred)
+        if local is not None:
+            return local / "index.mjs", local.name
+
+        # 首次安装：无任何本地兼容包，按兼容区间拉取最新稳定包并校验落盘。
         async with httpx.AsyncClient(follow_redirects=True) as http:
-            latest, version, size, digest = await _latest_release(http)
-            cached = _latest_compatible_cache(_cached_packages(cache))
-            if cached is not None and latest <= cached[0]:
-                _write_update_check(cache, current_now)
-                package = cached[1]
-                return package / "index.mjs", package.name
+            _, version, size, digest = await _latest_release(http)
             data = await _download(http, version, size, digest)
-
-        packages = _cached_packages(cache)
-        cached = _latest_compatible_cache(packages)
-        if cached is not None and latest <= cached[0]:
-            package = cached[1]
-        else:
-            package = cache / version
-            _install(data, package)
-        _write_update_check(cache, current_now)
+        package = cache / version
+        _install(data, package)
+        state["lastAttemptAt"] = current_ms
+        state["lastCheckedAt"] = current_ms
+        state["lastCheckOk"] = True
+        state["verifiedPackages"][version] = digest
+        state["knownRelease"] = {
+            "version": version,
+            "size": size,
+            "digest": digest,
+            "candidateId": f"{version}:{digest}",
+        }
+        save_update_state(cache, state)
+        return package / "index.mjs", version
     except (httpx.HTTPError, OSError, EOFError, tarfile.TarError, zlib.error, KeyError, ValueError, RecursionError) as exc:
         try:
-            cached = _latest_compatible_cache(_cached_packages(cache))
+            fallback = resolve_local_package(cache)
         except OSError:
-            pass
-        if cached is None:
+            fallback = None
+        if fallback is None:
             raise ManagedSidecarError(
                 f"无法下载或校验筑由上游（兼容版本 {VERSION_RANGE}），请检查网络后重载插件",
                 reason="download_failed",
             ) from exc
-        package = cached[1]
         if logs is not None:
-            logs.record("runtime_check_failed", version=package.name, reason=error_type(exc))
-        return package / "index.mjs", package.name
-
-    if cached is not None and package != cached[1]:
-        for old_version, old_package in packages:
-            if old_version < latest:
-                shutil.rmtree(old_package, ignore_errors=True)
-        if logs is not None:
-            logs.record("runtime_upgraded", fromVersion=cached[1].name, toVersion=package.name)
-    return package / "index.mjs", package.name
+            logs.record("runtime_check_failed", version=fallback.name, reason=error_type(exc))
+        return fallback / "index.mjs", fallback.name
 
 
 def _token(data_dir: Path) -> str:
@@ -299,14 +378,22 @@ class ManagedSidecar:
         self._stderr = deque(maxlen=4)
         self._ready = False
         self.version: str | None = None
+        self.url: str | None = None
 
-    async def start(self, data_dir: Path) -> tuple[str, str]:
+    @property
+    def running(self) -> bool:
+        return self._ready and self._process is not None and self._process.returncode is None
+
+    async def start(self, data_dir: Path, *, package: Path | None = None) -> tuple[str, str]:
         self._stderr.clear()
         step = "node"
         try:
             node, node_version = await _node_executable()
             step = "download"
-            entry, sidecar_version = await _runtime(data_dir, self.logs)
+            if package is not None:
+                entry, sidecar_version = package / "index.mjs", package.name
+            else:
+                entry, sidecar_version = await _runtime(data_dir, self.logs)
             self.version = sidecar_version
             step = "credentials"
             token = _token(data_dir)
@@ -325,6 +412,7 @@ class ManagedSidecar:
             if not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", url):
                 raise ValueError("unexpected sidecar startup result")
             self._ready = True
+            self.url = url
             self.logs.record("started", nodeVersion=node_version, port=int(url.rsplit(":", 1)[1]), version=sidecar_version)
             return url, token
         except (OSError, TimeoutError, ValueError, ManagedSidecarError) as exc:
@@ -358,6 +446,7 @@ class ManagedSidecar:
             self._record_stderr(line, truncated)
         code = await process.wait()
         if self._process is process and self._ready:
+            self._ready = False
             self.logs.sidecar_stderr("error" if code else "warn", "unexpected_exit", exit_code=code)
 
     def _record_stderr(self, line: bytearray, truncated: bool) -> None:
@@ -388,22 +477,32 @@ class ManagedSidecar:
 
     async def close(self) -> None:
         self.version = None
-        process, self._process = self._process, None
-        reader, self._stderr_task = self._stderr_task, None
+        self.url = None
         self._ready = False
+        process = self._process
+        reader = self._stderr_task
         if process is None:
+            self._stderr_task = None
             return
-        process.stdin.close()
+        if process.stdin is not None:
+            with suppress(OSError):
+                process.stdin.close()
         try:
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except TimeoutError:
                 if process.returncode is None:
-                    process.kill()
+                    with suppress(OSError):
+                        process.kill()
                 await process.wait()
         finally:
-            if reader is not None:
-                try:
-                    await asyncio.wait_for(reader, timeout=1)
-                except TimeoutError:
-                    pass
+            if process.returncode is not None:
+                if self._process is process:
+                    self._process = None
+                if self._stderr_task is reader:
+                    self._stderr_task = None
+                if reader is not None:
+                    try:
+                        await asyncio.wait_for(reader, timeout=1)
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass

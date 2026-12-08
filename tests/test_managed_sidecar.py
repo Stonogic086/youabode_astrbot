@@ -28,7 +28,8 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.cache = self.directory / "runtime"
-        self.stamp = self.cache / ".update-check.json"
+        self.stamp = self.cache / ".update-state.json"
+        self.legacy_stamp = self.cache / ".update-check.json"
         self.logs = AdapterLogBuffer()
         self.requests = []
         self.releases = []
@@ -102,7 +103,10 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
         first = await self.install_baseline()
         self.assertTrue(first[0].is_file())
         self.assertFalse((self.cache / "outside").exists())
-        self.assertEqual(json.loads(self.stamp.read_text()), {"checkedAt": START_TIME})
+        state = json.loads(self.stamp.read_text())
+        self.assertEqual(state["lastCheckedAt"], START_TIME * 1000)
+        self.assertIsNone(state["lastHealthyVersion"])
+        self.assertIn("0.2.0", state["verifiedPackages"])
         token = runtime._token(self.directory)
         second = await runtime._runtime(self.directory, now=START_TIME + 12 * 3600 - 1)
         self.assertEqual(first, second)
@@ -138,23 +142,18 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
                     expected.append(self.asset_url("0.2.0"))
                 self.assertEqual(self.requests, expected)
 
-    async def test_upgrades_at_interval_and_removes_older_cache(self):
+    async def test_startup_keeps_last_healthy_package_without_silent_upgrade(self):
         old_entry, old_version = await self.install_baseline()
         self.release("0.2.2")
         now = START_TIME + 12 * 3600
         entry, version = await runtime._runtime(self.directory, self.logs, now=now)
-        self.assertEqual((entry, version), (self.cache / "0.2.2" / "index.mjs", "0.2.2"))
-        self.assertTrue(entry.is_file())
-        self.assertFalse(old_entry.parent.exists())
-        self.assertEqual(json.loads(self.stamp.read_text()), {"checkedAt": now})
-        self.assertEqual(self.requests, [runtime.RELEASES_URL, self.asset_url("0.2.2")])
-        log, = self.logs.snapshot()
-        self.assertEqual((log["level"], log["msg"], log["meta"]), (
-            "info", "内置 Sidecar 已自动升级", {"fromVersion": old_version, "toVersion": version},
-        ))
+        self.assertEqual((entry, version), (old_entry, old_version))
+        self.assertTrue(old_entry.is_file())
+        self.assertEqual(self.requests, [])
 
-    async def test_keeps_highest_complete_compatible_cache_when_remote_is_older(self):
+    async def test_keeps_highest_complete_compatible_cache_when_state_is_missing(self):
         await self.install_baseline()
+        self.stamp.unlink()
         for version in ("0.2.2", "0.2.10", "0.3.0", "0.2.020", "0.2.99-beta"):
             runtime._install(self.archive(version), self.cache / version)
         incomplete = self.cache / "0.2.20"
@@ -163,8 +162,7 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
         now = START_TIME + 12 * 3600
         self.assertEqual(await runtime._runtime(self.directory, self.logs, now=now),
                          (self.cache / "0.2.10" / "index.mjs", "0.2.10"))
-        self.assertEqual(self.requests, [runtime.RELEASES_URL])
-        self.assertEqual(json.loads(self.stamp.read_text()), {"checkedAt": now})
+        self.assertEqual(self.requests, [])
         self.assertEqual(self.logs.snapshot(), [])
 
     async def test_replaces_incomplete_cache_at_selected_version(self):
@@ -177,42 +175,34 @@ class ManagedSidecarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.cache.iterdir()), {self.stamp, package})
         self.assertFalse((package / "partial").exists())
 
-    async def test_checks_again_when_timestamp_is_missing_invalid_or_in_future(self):
-        cached = await self.install_baseline()
-        self.stamp.unlink()
-        for stamp in (None, "{", "[]", '{"checkedAt":true}', '{"checkedAt":0}',
-                      '{"checkedAt":-1}', '{"checkedAt":1700000001}'):
-            with self.subTest(stamp=stamp):
-                self.requests.clear()
-                if stamp is not None:
-                    self.stamp.write_text(stamp)
-                self.assertEqual(await runtime._runtime(self.directory, now=START_TIME), cached)
-                self.assertEqual(self.requests, [runtime.RELEASES_URL])
-                self.assertEqual(json.loads(self.stamp.read_text()), {"checkedAt": START_TIME})
+    async def test_recovers_from_interrupted_pending_switch_and_migrates_legacy_stamp(self):
+        await self.install_baseline()
+        runtime._install(self.archive("0.2.2"), self.cache / "0.2.2")
+        state = json.loads(self.stamp.read_text())
+        state["pendingSwitch"] = {"fromVersion": "0.2.0", "toVersion": "0.2.2", "startedAt": START_TIME * 1000}
+        self.stamp.write_text(json.dumps(state))
+        entry, version = await runtime._runtime(self.directory, now=START_TIME)
+        self.assertEqual((entry, version), (self.cache / "0.2.0" / "index.mjs", "0.2.0"))
+        # pendingSwitch 须在启动并探活提交后才清理，避免启动前崩溃丢事务。
+        self.assertIsNotNone(json.loads(self.stamp.read_text())["pendingSwitch"])
 
-    async def test_update_failures_keep_cache_and_allow_retry(self):
-        cached = await self.install_baseline()
-        data = self.archive("0.2.2")
-        self.release("0.2.2", data=data)
-        now = START_TIME + 12 * 3600
-        for status, reason in ((500, "HTTPStatusError"), (403, "HTTPStatusError"), (429, "HTTPStatusError"),
-                               (None, "ReadTimeout"), (200, "ValueError")):
-            with self.subTest(status=status):
-                self.probe.side_effect = None
-                if status is None:
-                    self.probe.side_effect = httpx.ReadTimeout("fixture-timeout")
-                else:
-                    self.probe.return_value = httpx.Response(status, json=self.releases)
-                self.assets[self.asset_url("0.2.2")] = b"X" + data[1:]
-                self.assertEqual(await runtime._runtime(self.directory, self.logs, now=now), cached)
-                self.assertEqual(set(self.cache.iterdir()), {self.stamp, cached[0].parent})
-                self.assertEqual(json.loads(self.stamp.read_text()), {"checkedAt": START_TIME})
-                log = self.logs.snapshot()[-1]
-                self.assertEqual((log["level"], log["msg"], log["meta"]), (
-                    "warn", "内置 Sidecar 检查更新失败，已使用本地缓存", {"version": "0.2.0", "reason": reason},
-                ))
-        self.assets[self.asset_url("0.2.2")] = data
-        self.assertEqual((await runtime._runtime(self.directory, self.logs, now=now))[1], "0.2.2")
+        # 包内子文件符号链接逃逸须被拒绝。
+        escaped = self.directory / "escape.js"
+        escaped.write_text("evil", encoding="utf-8")
+        app_js = self.cache / "0.2.2" / "house-web" / "app.js"
+        app_js.unlink()
+        app_js.symlink_to(escaped)
+        self.assertFalse(runtime._complete_package(self.cache / "0.2.2"))
+
+        self.stamp.unlink()
+        self.legacy_stamp.write_text(json.dumps({"checkedAt": START_TIME}))
+        from youabode_astrbot.update_state import load_update_state
+        migrated = load_update_state(self.cache)
+        self.assertEqual(migrated["lastCheckedAt"], START_TIME * 1000)
+
+    async def test_local_bundle_source_works_when_sidecar_is_offline(self):
+        await self.install_baseline()
+        self.assertEqual(runtime.local_bundle_source(self.directory), "fixture")
 
     async def test_first_install_requires_a_usable_release(self):
         for response in (httpx.Response(500), httpx.Response(200, json={}), httpx.Response(200, json=[])):

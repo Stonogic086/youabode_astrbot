@@ -47,18 +47,24 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in self.context.register_web_api.call_args_list], [
             "/youabode_astrbot/house/bundle", "/youabode_astrbot/house/request",
             "/youabode_astrbot/house/events", "/youabode_astrbot/house/adapter-logs",
+            "/youabode_astrbot/house/update", "/youabode_astrbot/house/update-action",
         ])
         for username in (None, "api_key:fixture"):
             self.request.username = username
             self.assertEqual((await self.console("GET", "bootstrap")).code, 403)
             self.assertEqual((await self.dashboard.bundle()).code, 403)
             self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
+            self.assertEqual((await self.dashboard.update_status()).code, 403)
+            self.assertEqual((await self.dashboard.update_action()).code, 403)
         self.request.username = "fixture-dashboard"
         self.request.headers = {"sec-fetch-site": "cross-site"}
         self.assertEqual((await self.console("PUT", "draft", {})).code, 403)
         self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
+        self.assertEqual((await self.dashboard.update_status()).code, 403)
+        self.assertEqual((await self.dashboard.update_action()).code, 403)
         self.request.headers = {"origin": "https://other.invalid", "host": "dashboard.invalid"}
         self.assertEqual((await self.dashboard.adapter_logs()).code, 403)
+        self.assertEqual((await self.dashboard.update_status()).code, 403)
         self.request.headers = {}
         for method, route in (("GET", "publish"), ("GET", "../v1/meta"), ("POST", "//sidecar.invalid")):
             self.assertEqual((await self.console(method, route)).code, 400)
@@ -116,6 +122,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(frame.split("data: ")[1])["msg"], "控制台桥接请求失败")
         finally:
             await result.stream.aclose()
+        self.assertEqual(len(self.dashboard.logs._subscribers), 0)
         self.upstream.assert_not_called()
 
     async def test_proxy_supports_all_diagnostic_routes_and_logs_502(self):
@@ -169,6 +176,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(self.dashboard.logs.debug_enabled, debug_enabled)
         finally:
             await result.stream.aclose()
+        self.assertEqual(len(self.dashboard.logs._subscribers), 0)
 
     async def test_proxies_settings_read_and_write_to_the_same_endpoint(self):
         settings = {"commands": {"status": "/看看", "wake": "/叫醒"}}
@@ -246,3 +254,36 @@ assert.equal(status.textContent, '诊断日志已下载')
 """
         subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
                        cwd=Path(__file__).resolve().parents[1], check=True, timeout=5, capture_output=True)
+
+    async def test_bundle_falls_back_to_local_package_and_update_routes_work(self):
+        from youabode_astrbot.update_manager import SidecarUpdateManager
+        updater = SidecarUpdateManager(mode="managed", logs=self.dashboard.logs)
+        updater.local_bundle_source = Mock(return_value="export function mountHouseConsole() {}")
+        updater.get_status = Mock(return_value={"contractVersion": 1, "mode": "managed", "service": "offline"})
+        updater.start_check = AsyncMock(return_value={"operationId": "op-1"})
+        updater.dismiss = AsyncMock()
+        self.dashboard.bind_updater(updater)
+        self.dashboard.disconnect()
+
+        bundle = await self.dashboard.bundle()
+        self.assertEqual(bundle.data, {"source": "export function mountHouseConsole() {}"})
+        self.assertEqual((await self.dashboard.update_status()).data["mode"], "managed")
+
+        payload = {"action": "check", "requestId": "req-1"}
+        self.request.body = AsyncMock(return_value=json.dumps(payload).encode())
+        self.request.json = AsyncMock(return_value=payload)
+        self.assertEqual((await self.dashboard.update_action()).data, {"operationId": "op-1"})
+
+        # SSE 在 adapterOnly 模式下也能转发 sidecar_update 通知
+        self.request.query = {"session": self.session, "adapterOnly": "1"}
+        result = await self.dashboard.events()
+        try:
+            self.assertEqual(await anext(result.stream), b": connected\n\n")
+            updater._notify()
+            frame = (await asyncio.wait_for(anext(result.stream), timeout=1)).decode()
+            self.assertEqual(frame, "event: sidecar_update\ndata: {}\n\n")
+        finally:
+            await result.stream.aclose()
+        # 验证 aclosing 同步清理了订阅队列。
+        self.assertEqual(len(self.dashboard.logs._subscribers), 0)
+        self.assertEqual(len(updater._subscribers), 0)

@@ -312,21 +312,23 @@ class PluginSetup:
 
 class PluginTests(PluginSetup, unittest.IsolatedAsyncioTestCase):
     async def test_new_install_starts_managed_sidecar_and_stops_it_on_unload(self):
+        from tempfile import TemporaryDirectory
         await self.plugin.terminate()
         self.plugin.config = {"base_url": "", "api_token": ""}
         self.meta["version"] = "0.2.0"
         managed = Mock(version="0.2.2", close=AsyncMock(),
                        start=AsyncMock(return_value=("http://127.0.0.1:40123", "fixture-credential")))
-        with patch.object(self.main, "ManagedSidecar", return_value=managed), patch.object(
-            self.main.StarTools, "get_data_dir", return_value="fixture-directory", create=True,
-        ) as data_dir, patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
-            await self.plugin.initialize()
-        data_dir.assert_called_once_with("youabode_astrbot")
-        managed.start.assert_awaited_once_with("fixture-directory")
-        client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500, logs=self.plugin.logs)
-        self.assertEqual(self.plugin.logs.snapshot()[-1]["meta"]["version"], "0.2.2")
-        await self.plugin.terminate()
-        managed.close.assert_awaited_once()
+        with TemporaryDirectory() as tmpdir:
+            with patch.object(self.main, "ManagedSidecar", return_value=managed), patch.object(
+                self.main.StarTools, "get_data_dir", return_value=tmpdir, create=True,
+            ) as data_dir, patch.object(self.main, "YouAbodeClient", return_value=self.client) as client_factory:
+                await self.plugin.initialize()
+            data_dir.assert_called_once_with("youabode_astrbot")
+            managed.start.assert_awaited_once_with(tmpdir)
+            client_factory.assert_called_once_with("http://127.0.0.1:40123", "fixture-credential", 500, logs=self.plugin.logs)
+            self.assertEqual(self.plugin.logs.snapshot()[-1]["meta"]["version"], "0.2.2")
+            await self.plugin.terminate()
+            managed.close.assert_awaited_once()
 
     async def test_connection_reports_metadata_when_managed_version_is_unavailable_or_external(self):
         self.meta["version"] = "0.2.1"

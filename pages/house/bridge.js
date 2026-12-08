@@ -48,8 +48,72 @@ function consoleTransport(bridge) {
     },
   }
 
+  let updateConsumed = false
+  const sidecarUpdate = {
+    getStatus() {
+      updateConsumed = true
+      return bridge.apiGet("house/update")
+    },
+    check({ requestId }) {
+      return bridge.apiPost("house/update-action", { action: "check", requestId })
+    },
+    apply({ candidateId, requestId }) {
+      return bridge.apiPost("house/update-action", { action: "apply", candidateId, requestId })
+    },
+    async dismiss({ candidateId }) {
+      await bridge.apiPost("house/update-action", { action: "dismiss", candidateId })
+    },
+    async ignoreVersion({ candidateId }) {
+      await bridge.apiPost("house/update-action", { action: "ignore", candidateId })
+    },
+    recover({ requestId }) {
+      return bridge.apiPost("house/update-action", { action: "recover", requestId })
+    },
+    subscribe(onChange) {
+      let closed = false
+      let connectedOnce = false
+      let subscription
+      let retry
+      const unsubscribe = id => bridge.unsubscribeSSE(id).catch(() => {})
+      const reconnect = () => {
+        if (closed || retry != null) return
+        retry = setTimeout(() => {
+          retry = undefined
+          connect()
+        }, 1_000)
+      }
+      function connect() {
+        if (subscription) void unsubscribe(subscription)
+        subscription = undefined
+        void bridge.subscribeSSE("house/events", {
+          onOpen: () => {
+            if (closed) return
+            if (connectedOnce) onChange()
+            connectedOnce = true
+          },
+          onMessage: ({ eventType }) => {
+            if (!closed && eventType === "sidecar_update") onChange()
+          },
+          onClose: reconnect,
+          onError: reconnect,
+        }, { session, adapterOnly: "1" }).then(id => {
+          if (closed) return unsubscribe(id)
+          subscription = id
+        }).catch(reconnect)
+      }
+      connect()
+      return () => {
+        closed = true
+        clearTimeout(retry)
+        if (subscription) void unsubscribe(subscription)
+      }
+    },
+  }
+
   return {
     adapterLogs,
+    sidecarUpdate,
+    wasUpdateConsumed: () => updateConsumed,
     async fetch(url, init) {
       const signal = init?.signal
       signal?.throwIfAborted()
@@ -117,8 +181,49 @@ async function start() {
     if (typeof mountHouseConsole !== "function") {
       throw new Error("请先升级筑由 Sidecar")
     }
-    const unmount = mountHouseConsole(root, consoleTransport(bridge))
+    const transport = consoleTransport(bridge)
+    const unmount = mountHouseConsole(root, transport)
     window.addEventListener("pagehide", unmount, { once: true })
+    // 兼容旧版 Sidecar bundle（未消费 sidecarUpdate）：若离线或有新版本，提供宿主级最小恢复/更新栏。
+    setTimeout(() => {
+      if (transport.wasUpdateConsumed()) return
+      void bridge.apiGet("house/update").then(info => {
+        if (!info || info.mode !== "managed") return
+        if (info.service !== "offline" && info.notice !== "eligible") return
+        const bar = document.createElement("div")
+        if (bar.style) {
+          Object.assign(bar.style, {
+            position: "fixed", top: "8px", right: "12px", zIndex: "9999", display: "flex", gap: "8px",
+            alignItems: "center", padding: "8px 12px", borderRadius: "8px", background: "#fff",
+            border: "1px solid #d4d4d8", boxShadow: "0 4px 12px rgba(0,0,0,0.12)", fontSize: "13px",
+          })
+        }
+        const label = document.createElement("span")
+        label.textContent = info.service === "offline"
+          ? "房屋服务离线（旧版控制台）"
+          : `发现新版本 v${info.candidate?.version ?? ""}`
+        const action = document.createElement("button")
+        action.textContent = info.candidate && info.can?.apply ? "下载并更新" : "重试启动"
+        action.addEventListener("click", async () => {
+          action.disabled = true
+          try {
+            if (info.candidate && info.can?.apply) {
+              await bridge.apiPost("house/update-action", {
+                action: "apply", candidateId: info.candidate.id, requestId: `legacy-${Date.now()}`,
+              })
+              label.textContent = "正在更新，请稍候刷新页面"
+            } else if (info.can?.recover) {
+              await bridge.apiPost("house/update-action", { action: "recover", requestId: `legacy-${Date.now()}` })
+              label.textContent = "正在恢复启动，请稍候刷新页面"
+            }
+          } catch {
+            label.textContent = "操作失败，请下载诊断日志排查"
+          }
+        })
+        bar.append(label, action)
+        root.append(bar)
+      }).catch(() => {})
+    }, 500)
   } finally {
     URL.revokeObjectURL(url)
   }
@@ -150,5 +255,34 @@ void start().catch(error => {
       download.textContent = "下载诊断日志"
     }
   })
-  root.append(download)
+  const retry = document.createElement("button")
+  retry.textContent = "重新检测并启动"
+  if (retry.style) retry.style.marginLeft = "8px"
+  retry.addEventListener("click", async () => {
+    retry.disabled = true
+    retry.textContent = "正在重试…"
+    try {
+      const info = await bridge.apiGet("house/update")
+      if (info?.mode === "managed" && info.candidate && info.can?.apply) {
+        await bridge.apiPost("house/update-action", {
+          action: "apply", candidateId: info.candidate.id, requestId: `fallback-apply-${Date.now()}`,
+        })
+        status.textContent = `正在下载并应用 v${info.candidate.version}，请稍候刷新此页。`
+      } else if (info?.mode === "managed" && info.can?.recover) {
+        await bridge.apiPost("house/update-action", { action: "recover", requestId: `fallback-${Date.now()}` })
+        status.textContent = "已触发恢复启动，请稍候片刻后刷新此页。"
+      } else if (info?.mode === "managed" && info.can?.check) {
+        await bridge.apiPost("house/update-action", { action: "check", requestId: `fallback-${Date.now()}` })
+        status.textContent = "已触发检查更新，请稍候再次点击此按钮下载并启动。"
+      } else {
+        window.location.reload()
+      }
+    } catch {
+      status.textContent = "重试失败，请检查网络或下载诊断日志排查。"
+    } finally {
+      retry.disabled = false
+      retry.textContent = "重新检测并启动"
+    }
+  })
+  root.append(download, retry)
 })

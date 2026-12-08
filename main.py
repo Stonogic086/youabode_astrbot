@@ -31,6 +31,7 @@ from .ingress import (
 from .log_buffer import AdapterLogBuffer, error_type
 from .mailbox import FORCE_WAKE_INPUT, MAIL_TURN, NEW_CHAT, MailboxRoutes, MailTurn
 from .managed_sidecar import STABLE_VERSION_PATTERN, ManagedSidecar, ManagedSidecarError
+from .update_manager import SidecarUpdateManager
 from .wake_reply import NativeMailDelivery, background_event, qq_chat_target, qq_route, send_proactive_mail_reply
 
 
@@ -104,6 +105,7 @@ class YouAbodePlugin(Star):
         self._tool: PositionMoveTool | None = None
         self._dashboard = None
         self._managed_sidecar: ManagedSidecar | None = None
+        self._updater: SidecarUpdateManager | None = None
         self._wake_events: dict[tuple[str, str], None] = {}
         self._routes = MailboxRoutes(self)
         self._mail_worker: asyncio.Task | None = None
@@ -130,17 +132,40 @@ class YouAbodePlugin(Star):
         self.logs.protect(credential=token)
         if base_url in ("", DEFAULT_EXTERNAL_URL) and not token:
             self.logs.host_mode = "managed"
-            managed = ManagedSidecar(self.logs)
             try:
-                base_url, token = await managed.start(StarTools.get_data_dir("youabode_astrbot"))
+                data_dir = StarTools.get_data_dir("youabode_astrbot")
+            except (OSError, RuntimeError, ValueError):
+                self.logs.record("configuration", reason="data_dir_unavailable")
+                return
+            managed = ManagedSidecar(self.logs)
+            self._managed_sidecar = managed
+            self._updater = SidecarUpdateManager(
+                mode="managed",
+                data_dir=data_dir,
+                sidecar=managed,
+                logs=self.logs,
+                on_draining=self._on_sidecar_draining,
+                on_switched=self._on_sidecar_switched,
+            )
+            self._updater.set_starting(True)
+            if self._dashboard is not None:
+                self._dashboard.bind_updater(self._updater)
+            try:
+                base_url, token = await managed.start(data_dir)
             except ManagedSidecarError:
                 return
             except (OSError, RuntimeError, ValueError):
                 self.logs.record("configuration", reason="data_dir_unavailable")
                 return
-            self._managed_sidecar = managed
+            finally:
+                self._updater.set_starting(False)
+            if managed.version:
+                self._updater.mark_healthy_startup(managed.version)
         else:
             self.logs.host_mode = "external"
+            self._updater = SidecarUpdateManager(mode="external", logs=self.logs)
+            if self._dashboard is not None:
+                self._dashboard.bind_updater(self._updater)
         try:
             base_url = base_url or DEFAULT_EXTERNAL_URL
             url = httpx.URL(base_url)
@@ -163,9 +188,41 @@ class YouAbodePlugin(Star):
             await self._ensure_meta(force=True)
             await self._routes.load()
             self._mail_worker = asyncio.create_task(self._poll_mailboxes())
+            if self._updater is not None and self.logs.host_mode == "managed":
+                self._updater.schedule_startup_check()
         except (Exception, asyncio.CancelledError):
             await self.terminate()
             raise
+
+    async def _on_sidecar_draining(self) -> None:
+        if self._dashboard is not None:
+            self._dashboard.disconnect()
+
+    async def _on_sidecar_switched(self, base_url: str, token: str, _version: str) -> None:
+        url = httpx.URL(base_url)
+        async with self._meta_lock:
+            if self.client is not None:
+                self.client.retarget(base_url)
+            else:
+                self.client = YouAbodeClient(base_url, token, self.config.get("timeout_ms", 500), logs=self.logs)
+            self._meta = None
+            self._meta_until = 0.0
+        meta = await self._ensure_meta(force=True)
+        if meta is None:
+            raise RuntimeError("sidecar_meta_unavailable")
+        if self._dashboard is not None:
+            self._dashboard.connect(url)
+        if self._mail_worker is None:
+            await self._routes.load()
+            self._mail_worker = asyncio.create_task(self._poll_mailboxes())
+
+    async def _close_updater(self) -> None:
+        updater, self._updater = self._updater, None
+        if updater is not None:
+            try:
+                await updater.close()
+            except Exception as exc:
+                self.logs.record("cleanup", step="updater", error=error_type(exc))
 
     async def _close_managed_sidecar(self) -> None:
         managed, self._managed_sidecar = self._managed_sidecar, None
@@ -182,6 +239,8 @@ class YouAbodePlugin(Star):
             self._tool = None
 
     async def terminate(self) -> None:
+        # 先停更新器并拒绝新动作，避免切换回调在清理途中重建客户端或后台任务。
+        await self._close_updater()
         try:
             await self._close_plugin_resources()
         finally:
